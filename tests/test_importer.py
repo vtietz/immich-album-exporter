@@ -372,7 +372,9 @@ def test_importer_skips_asset_on_download_http_error(tmp_path: Path) -> None:
     summary = importer.run_once()
 
     assert summary.assets_imported == 0
-    assert summary.assets_skipped == 1
+    assert (summary.assets_skipped, summary.assets_failed) == (0, 1)
+    # A failed download is reported but does not fail the run; it is retried next time.
+    assert summary.succeeded
     assert not (tmp_path / "target" / "2026" / "2026-01-24 Flaky Download" / "20260124_091504.jpg").exists()
 
     record = state.get_asset_import("album-1", "asset-fail")

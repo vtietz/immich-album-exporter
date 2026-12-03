@@ -20,8 +20,16 @@ SEARCH_PAGE_SIZE_MAX = 1000
 MAX_SEARCH_PAGES = 100_000
 
 
-class AlbumEnumerationError(RuntimeError):
+class EnumerationError(RuntimeError):
+    """Raised when an asset selection cannot be enumerated completely and reliably."""
+
+
+class AlbumEnumerationError(EnumerationError):
     """Raised when the assets of an album cannot be enumerated completely and reliably."""
+
+
+class LibraryEnumerationError(EnumerationError):
+    """Raised when the account library or its owner cannot be enumerated reliably."""
 
 
 class AlbumIdentityError(AlbumEnumerationError):
@@ -116,7 +124,7 @@ class ImmichClient:
         if embedded is not None:
             if not isinstance(embedded, list):
                 raise AlbumEnumerationError(f"Album {album_id} has a malformed embedded asset list")
-            return _deduplicate_assets(album_id, embedded)
+            return _deduplicate_assets(f"Album {album_id}", embedded)
 
         expected_count = _require_asset_count(album)
         last_problem = ""
@@ -141,6 +149,30 @@ class ImmichClient:
             "The album may be changing while it is read; it will be retried on the next run."
         )
 
+    def get_my_user_id(self) -> str:
+        """Return the ID of the account behind the configured credentials (`user.read`)."""
+        payload = self._get_json("users/me")
+        user_id = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(user_id, str) or not user_id:
+            raise LibraryEnumerationError("Malformed response for users/me: the account has no id")
+        return user_id
+
+    def get_library_assets(self) -> list[dict[str, Any]]:
+        """Return every timeline and archived asset the account can search, exactly once.
+
+        Uses `POST /search/metadata` without an album filter (`asset.read`). Immich
+        includes assets of partners who share their library into the timeline, so
+        callers must still check `ownerId`. Trashed assets are excluded by the server
+        (`withDeleted` defaults to false); hidden Live Photo video parts and locked
+        assets are not requested.
+        """
+        collected: list[dict[str, Any]] = []
+        for visibility in ALBUM_ASSET_VISIBILITIES:
+            collected.extend(
+                self._search_assets("Library", {"visibility": visibility}, LibraryEnumerationError)
+            )
+        return _deduplicate_assets("Library", collected, LibraryEnumerationError)
+
     def download_asset(self, asset_id: str, destination: Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with self._client.stream("GET", f"assets/{asset_id}/original") as response:
@@ -158,31 +190,30 @@ class ImmichClient:
     def _search_album_assets(self, album_id: str) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         for visibility in ALBUM_ASSET_VISIBILITIES:
-            collected.extend(self._search_album_assets_with_visibility(album_id, visibility))
-        return _deduplicate_assets(album_id, collected)
+            collected.extend(
+                self._search_assets(f"Album {album_id}", {"albumIds": [album_id], "visibility": visibility})
+            )
+        return _deduplicate_assets(f"Album {album_id}", collected)
 
-    def _search_album_assets_with_visibility(self, album_id: str, visibility: str) -> list[dict[str, Any]]:
+    def _search_assets(
+        self,
+        label: str,
+        filters: dict[str, Any],
+        error_type: type[EnumerationError] = AlbumEnumerationError,
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         page = 1
         while True:
             if page > MAX_SEARCH_PAGES:
-                raise AlbumEnumerationError(f"Album {album_id}: search exceeded {MAX_SEARCH_PAGES} pages")
+                raise error_type(f"{label}: search exceeded {MAX_SEARCH_PAGES} pages")
 
             response = self._post_json(
                 "search/metadata",
-                {
-                    "albumIds": [album_id],
-                    "visibility": visibility,
-                    "page": page,
-                    "size": self._search_page_size,
-                    "withExif": True,
-                },
+                {**filters, "page": page, "size": self._search_page_size, "withExif": True},
             )
-            page_items, next_page = _parse_search_page(album_id, page, response)
+            page_items, next_page = _parse_search_page(label, page, response, error_type)
             if next_page is not None and not page_items:
-                raise AlbumEnumerationError(
-                    f"Album {album_id}: search page {page} was empty but advertised a next page"
-                )
+                raise error_type(f"{label}: search page {page} was empty but advertised a next page")
             items.extend(page_items)
 
             if next_page is None:
@@ -216,20 +247,25 @@ def _require_asset_count(album: dict[str, Any]) -> int:
     return count
 
 
-def _parse_search_page(album_id: str, page: int, response: Any) -> tuple[list[dict[str, Any]], int | None]:
+def _parse_search_page(
+    label: str,
+    page: int,
+    response: Any,
+    error_type: type[EnumerationError] = AlbumEnumerationError,
+) -> tuple[list[dict[str, Any]], int | None]:
     assets = response.get("assets") if isinstance(response, dict) else None
     if not isinstance(assets, dict):
-        raise AlbumEnumerationError(f"Album {album_id}: malformed search response on page {page} (missing 'assets')")
+        raise error_type(f"{label}: malformed search response on page {page} (missing 'assets')")
 
     items = assets.get("items")
     if not isinstance(items, list):
-        raise AlbumEnumerationError(f"Album {album_id}: malformed search response on page {page} (missing 'assets.items')")
+        raise error_type(f"{label}: malformed search response on page {page} (missing 'assets.items')")
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
-            raise AlbumEnumerationError(f"Album {album_id}: search page {page} contains an asset without an id")
+            raise error_type(f"{label}: search page {page} contains an asset without an id")
 
     if "nextPage" not in assets:
-        raise AlbumEnumerationError(f"Album {album_id}: malformed search response on page {page} (missing 'assets.nextPage')")
+        raise error_type(f"{label}: malformed search response on page {page} (missing 'assets.nextPage')")
     raw_next = assets["nextPage"]
     if raw_next is None:
         return items, None
@@ -237,20 +273,24 @@ def _parse_search_page(album_id: str, page: int, response: Any) -> tuple[list[di
     try:
         next_page = int(str(raw_next))
     except ValueError as error:
-        raise AlbumEnumerationError(f"Album {album_id}: invalid next page token {raw_next!r} on page {page}") from error
+        raise error_type(f"{label}: invalid next page token {raw_next!r} on page {page}") from error
     if next_page != page + 1:
         # Immich uses offset pagination with `nextPage = page + 1`. Anything else
         # (repeated, backwards or skipping tokens) risks loops or silent gaps.
-        raise AlbumEnumerationError(f"Album {album_id}: unexpected next page token {raw_next!r} on page {page}")
+        raise error_type(f"{label}: unexpected next page token {raw_next!r} on page {page}")
     return items, next_page
 
 
-def _deduplicate_assets(album_id: str, assets: list[Any]) -> list[dict[str, Any]]:
+def _deduplicate_assets(
+    label: str,
+    assets: list[Any],
+    error_type: type[EnumerationError] = AlbumEnumerationError,
+) -> list[dict[str, Any]]:
     seen: set[str] = set()
     unique: list[dict[str, Any]] = []
     for asset in assets:
         if not isinstance(asset, dict) or not isinstance(asset.get("id"), str) or not asset["id"]:
-            raise AlbumEnumerationError(f"Album {album_id} contains an asset without an id")
+            raise error_type(f"{label} contains an asset without an id")
         if asset["id"] in seen:
             continue
         seen.add(asset["id"])

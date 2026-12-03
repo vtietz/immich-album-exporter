@@ -8,6 +8,7 @@ import re
 from typing import Any, Literal, cast
 
 from croniter import CroniterBadCronError, croniter
+from jinja2 import Environment, TemplateSyntaxError, meta
 import yaml
 
 from .metadata import parse_datetime
@@ -15,6 +16,7 @@ from .metadata import parse_datetime
 
 ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::([^}]*))?\}")
 SelectionMode = Literal["owned", "shared", "owned_or_shared"]
+SelectionSource = Literal["albums", "library"]
 CollisionPolicy = Literal["append", "skip", "overwrite"]
 DeduplicationMode = Literal["global", "album", "none"]
 
@@ -59,6 +61,48 @@ def _parse_deduplication_mode(mode_value: Any) -> DeduplicationMode:
     return "global"
 
 
+def _parse_selection_source(value: Any) -> SelectionSource:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "albums"
+    if isinstance(value, str) and value.strip().lower() in {"albums", "library"}:
+        return cast(SelectionSource, value.strip().lower())
+    raise ValueError(f"Invalid selection.source: {value!r}. Expected one of: albums, library")
+
+
+ALBUM_TEMPLATE_VARIABLES = {"album", "album_date", "album_title", "album_slug", "album_display_title"}
+
+
+def _validate_library_source(config: AppConfig) -> None:
+    """Reject settings that only make sense for album exports, instead of silently ignoring them."""
+    selection = config.selection
+    problems: list[str] = []
+    if selection.include_album_ids:
+        problems.append("selection.include_album_ids must be empty")
+    if selection.exclude_album_ids:
+        problems.append("selection.exclude_album_ids must be empty")
+    if selection.start_date is not None:
+        problems.append("selection.start_date filters albums and must be empty")
+    if config.behavior.deduplication_mode == "none":
+        problems.append("behavior.deduplication_mode must be global or album (none would export everything again on every run)")
+
+    asset_folder = config.templates.asset_folder
+    if asset_folder is None:
+        problems.append("templates.asset_folder is required, for example \"{{ asset_date.strftime('%Y') }}\"")
+    else:
+        try:
+            referenced = meta.find_undeclared_variables(Environment().parse(asset_folder))
+        except TemplateSyntaxError as error:
+            raise ValueError(f"Invalid templates.asset_folder: {error}") from error
+        album_variables = sorted(referenced & ALBUM_TEMPLATE_VARIABLES)
+        if album_variables:
+            problems.append(
+                "templates.asset_folder may not use album variables (" + ", ".join(album_variables) + ")"
+            )
+
+    if problems:
+        raise ValueError("selection.source is library, but " + "; ".join(problems))
+
+
 def _parse_string_list(value: Any, field_name: str, default: list[str] | None = None) -> list[str]:
     if value is None:
         return list(default or [])
@@ -95,6 +139,7 @@ class ImmichConfig:
 
 @dataclass(slots=True)
 class SelectionConfig:
+    source: SelectionSource = "albums"
     mode: SelectionMode = "owned_or_shared"
     user_id: str | None = None
     start_date: datetime | None = None
@@ -266,7 +311,7 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
     if not api_key and not access_token:
         raise ValueError("Either immich.api_key or immich.access_token must be configured")
 
-    return AppConfig(
+    config = AppConfig(
         immich=ImmichConfig(
             base_url=immich_raw["base_url"],
             api_key=api_key,
@@ -274,6 +319,7 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
             request_timeout_seconds=int(immich_raw.get("request_timeout_seconds", 60)),
         ),
         selection=SelectionConfig(
+            source=_parse_selection_source(expanded.get("selection", {}).get("source")),
             mode=expanded.get("selection", {}).get("mode", "owned_or_shared"),
             user_id=expanded.get("selection", {}).get("user_id") or None,
             start_date=parse_datetime(expanded.get("selection", {}).get("start_date")),
@@ -320,3 +366,6 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
         ),
         name=name,
     )
+    if config.selection.source == "library":
+        _validate_library_source(config)
+    return config

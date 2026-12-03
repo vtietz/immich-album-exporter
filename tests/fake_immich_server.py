@@ -5,6 +5,10 @@ Supports both response generations:
 - ``legacy=True`` (Immich <= v2): ``GET /albums/{id}`` embeds ``assets`` and has ``ownerId``.
 - ``legacy=False`` (Immich v3): no embedded assets, no ``ownerId``; assets are
   enumerated via ``POST /search/metadata`` with ``nextPage = str(page + 1)``.
+
+Library searches (no ``albumIds``) return the authenticated user's assets plus those
+of ``partner_ids``, like Immich's timeline search. ``api_keys`` maps ``x-api-key``
+values to user IDs so several accounts can share one server.
 """
 
 from __future__ import annotations
@@ -24,9 +28,10 @@ class FakeAsset:
     visibility: str = "timeline"
     deleted_at: str | None = None
     content: bytes = b""
+    owner_id: str | None = "user-1"
 
     def to_response(self) -> dict[str, Any]:
-        return {
+        response: dict[str, Any] = {
             "id": self.id,
             "type": "IMAGE",
             "originalFileName": self.original_file_name,
@@ -36,6 +41,9 @@ class FakeAsset:
             "isTrashed": self.deleted_at is not None,
             "exifInfo": {"dateTimeOriginal": self.file_created_at},
         }
+        if self.owner_id is not None:
+            response["ownerId"] = self.owner_id
+        return response
 
 
 @dataclass
@@ -52,6 +60,9 @@ class FakeImmichServer:
     def __init__(self, *, legacy: bool = False, auth_user_id: str = "user-1") -> None:
         self.legacy = legacy
         self.auth_user_id = auth_user_id
+        self.api_keys: dict[str, str] = {}
+        self.partner_ids: set[str] = set()
+        self.failing_downloads: set[str] = set()
         self.albums: dict[str, FakeAlbum] = {}
         self.assets: dict[str, FakeAsset] = {}
         self.requests: list[httpx.Request] = []
@@ -68,6 +79,10 @@ class FakeImmichServer:
         for asset in assets:
             self.assets[asset.id] = asset
             album.asset_ids.append(asset.id)
+
+    def add_assets(self, assets: list[FakeAsset]) -> None:
+        for asset in assets:
+            self.assets[asset.id] = asset
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self._handle)
@@ -111,10 +126,16 @@ class FakeImmichServer:
     def _visible_albums(self) -> list[FakeAlbum]:
         return [a for a in self.albums.values() if a.owner_id == self.auth_user_id or self.auth_user_id in a.member_ids]
 
+    def _user_for(self, request: httpx.Request) -> str:
+        return self.api_keys.get(request.headers.get("x-api-key", ""), self.auth_user_id)
+
     def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path.removeprefix("/api").strip("/")
         parts = path.split("/")
+
+        if request.method == "GET" and path == "users/me":
+            return httpx.Response(200, json={"id": self._user_for(request), "name": "Me", "email": "me@example.com"})
 
         if request.method == "GET" and path == "albums":
             return self._list_albums(request)
@@ -133,6 +154,8 @@ class FakeImmichServer:
             asset = self.assets.get(parts[1])
             if asset is None:
                 return httpx.Response(404)
+            if asset.id in self.failing_downloads:
+                return httpx.Response(500, json={"message": "Internal server error"})
             return httpx.Response(200, content=asset.content or asset.id.encode())
         return httpx.Response(404, json={"message": f"unhandled {request.method} {path}"})
 
@@ -169,6 +192,16 @@ class FakeImmichServer:
         matches: list[FakeAsset] = []
         for album_id in album_ids:
             matches.extend(self._album_assets(self.albums[album_id], visibilities))
+        if not album_ids:
+            owners = {self._user_for(request), *self.partner_ids}
+            matches = sorted(
+                (
+                    a for a in self.assets.values()
+                    if (a.owner_id in owners or a.owner_id is None) and a.deleted_at is None and a.visibility in visibilities
+                ),
+                key=lambda a: (a.file_created_at, a.id),
+                reverse=True,
+            )
 
         page = int(body.get("page", 1))
         size = int(body.get("size", 250))

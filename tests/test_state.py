@@ -29,7 +29,7 @@ def test_state_isolates_profiles_sharing_one_database(tmp_path: Path) -> None:
 
     assert bob.get_album_mapping("album-1") is None
     assert bob.get_asset_import("album-1", "asset-1") is None
-    assert bob.get_imported_asset_anywhere("asset-1") is None
+    assert bob.get_imported_assets_anywhere("asset-1") == []
 
     bob.save_album_mapping("album-1", "bob/dir", "Shared")
     assert alice.get_album_mapping("album-1").target_relpath == "alice/dir"

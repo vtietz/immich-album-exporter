@@ -8,6 +8,7 @@ from immich_album_exporter.immich_client import (
     AlbumEnumerationError,
     AlbumIdentityError,
     ImmichClient,
+    LibraryEnumerationError,
     album_member_ids,
     album_owner_id,
 )
@@ -345,3 +346,36 @@ def search_response(assets: list[FakeAsset], next_page: str | None) -> httpx.Res
             },
         },
     )
+
+
+def test_get_library_assets_searches_without_album_filter_and_pages_through_both_visibilities() -> None:
+    server = FakeImmichServer()
+    server.add_assets(make_assets(5) + make_assets(3, prefix="archived", visibility="archive"))
+    server.add_assets(make_assets(2, prefix="hidden", visibility="hidden"))
+    server.add_assets([FakeAsset("trashed", "T.JPG", "2026-01-01T00:00:00Z", deleted_at="2026-02-01T00:00:00Z")])
+    client = make_client(server, search_page_size=2)
+
+    assets = client.get_library_assets()
+
+    assert sorted(a["id"] for a in assets) == sorted(
+        [f"asset-{i:05d}" for i in range(5)] + [f"archived-{i:05d}" for i in range(3)]
+    )
+    assert all("albumIds" not in body for body in server.search_bodies)
+    assert {body["visibility"] for body in server.search_bodies} == {"timeline", "archive"}
+    assert max(body["page"] for body in server.search_bodies) == 3
+
+
+def test_get_library_assets_rejects_malformed_pages() -> None:
+    server = FakeImmichServer()
+    server.add_assets(make_assets(3))
+    server.search_override = lambda body, call: httpx.Response(200, json={"assets": {"items": []}})
+
+    with pytest.raises(LibraryEnumerationError, match="Library: malformed search response"):
+        make_client(server).get_library_assets()
+
+
+def test_get_my_user_id_returns_the_authenticated_account() -> None:
+    server = FakeImmichServer()
+    server.api_keys = {"secret": "user-42"}
+
+    assert make_client(server).get_my_user_id() == "user-42"

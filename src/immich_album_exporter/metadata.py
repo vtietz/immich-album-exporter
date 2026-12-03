@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import mimetypes
 import re
@@ -22,7 +22,7 @@ def _iter_candidates(asset: dict[str, Any], paths: Iterable[tuple[str, ...]]) ->
             yield current
 
 
-def parse_datetime(value: str | datetime | None) -> datetime | None:
+def parse_datetime(value: str | date | datetime | None) -> datetime | None:
     local_tz = datetime.now().astimezone().tzinfo
     if local_tz is None:
         return None
@@ -31,6 +31,9 @@ def parse_datetime(value: str | datetime | None) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return value.astimezone(local_tz) if value.tzinfo else value.replace(tzinfo=local_tz)
+    if isinstance(value, date):
+        # Unquoted YAML dates (`start_date: 2026-01-01`) arrive as `date` objects.
+        return datetime(value.year, value.month, value.day, tzinfo=local_tz)
 
     normalized = value.replace("Z", "+00:00")
     try:

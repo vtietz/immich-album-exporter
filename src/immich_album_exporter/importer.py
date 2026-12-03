@@ -14,13 +14,27 @@ from croniter import croniter
 import httpx
 
 from .config import AppConfig, PollConfig
-from .immich_client import AlbumEnumerationError, AlbumIdentityError, ImmichClient, album_member_ids, album_owner_id
+from .immich_client import (
+    AlbumIdentityError,
+    EnumerationError,
+    ImmichClient,
+    LibraryEnumerationError,
+    album_member_ids,
+    album_owner_id,
+)
 from .metadata import parse_datetime, resolve_album_date, resolve_asset_date, resolve_extension, resolve_original_filename
 from .state import AssetImportRecord, StateStore
 from .template import TemplateRenderError, TemplateRenderer
 
 
 logger = logging.getLogger(__name__)
+
+# State scope (`asset_imports.album_id`) of assets exported with `selection.source: library`.
+# Album IDs are UUIDs, so this can never collide with a real album.
+LIBRARY_SCOPE_ID = "__library__"
+
+ALBUM_PERMISSIONS = "album.read, asset.read, asset.download"
+LIBRARY_PERMISSIONS = "user.read, asset.read, asset.download"
 
 
 @dataclass(slots=True)
@@ -30,10 +44,16 @@ class SyncSummary:
     assets_skipped: int = 0
     assets_conflicted: int = 0
     albums_failed: int = 0
+    # Downloads that failed; they are retried on the next run.
+    assets_failed: int = 0
+    # Library mode only.
+    library_failed: int = 0
+    assets_not_owned: int = 0
+    assets_unverified: int = 0
 
     @property
     def succeeded(self) -> bool:
-        return self.albums_failed == 0
+        return self.albums_failed == 0 and self.library_failed == 0
 
 
 class _ProfileLogger(logging.LoggerAdapter):
@@ -71,7 +91,50 @@ class AlbumImporter:
     def name(self) -> str | None:
         return self._config.name
 
+    @property
+    def _is_library(self) -> bool:
+        return self._config.selection.source == "library"
+
     def run_once(self) -> SyncSummary:
+        if self._is_library:
+            return self._run_library_once()
+        return self._run_albums_once()
+
+    def _run_library_once(self) -> SyncSummary:
+        summary = SyncSummary()
+        try:
+            account_id = self._client.get_my_user_id()
+            expected_id = self._config.selection.user_id
+            if expected_id and expected_id != account_id:
+                # Guards against a profile configured with someone else's API key.
+                raise LibraryEnumerationError(
+                    f"the credentials belong to user {account_id}, but selection.user_id is {expected_id}"
+                )
+            # Enumerate completely before downloading, like album exports.
+            assets = self._client.get_library_assets()
+        except (EnumerationError, httpx.HTTPError) as error:
+            summary.library_failed += 1
+            self._log.error("Failed to enumerate the library: %s", _describe_error(error, LIBRARY_PERMISSIONS))
+            self._log_summary(summary)
+            return summary
+
+        for asset in assets:
+            owner_id = asset.get("ownerId")
+            if not isinstance(owner_id, str) or not owner_id:
+                summary.assets_unverified += 1
+                self._log.warning("Skipping asset %s because Immich did not report its owner", asset["id"])
+                continue
+            if owner_id != account_id:
+                # Partner assets appear in search results but belong to another account.
+                summary.assets_not_owned += 1
+                self._log.debug("Skipping asset %s owned by user %s", asset["id"], owner_id)
+                continue
+            self._count(summary, self._import_asset(LIBRARY_SCOPE_ID, None, asset, None))
+
+        self._log_summary(summary)
+        return summary
+
+    def _run_albums_once(self) -> SyncSummary:
         summary = SyncSummary()
         candidate_albums = self._client.list_albums(self._config.selection.mode)
 
@@ -95,9 +158,9 @@ class AlbumImporter:
                 # Enumerate completely before touching state or the target, so a
                 # failed or partial enumeration never looks like an empty album.
                 assets = self._client.get_album_assets(album)
-            except (AlbumEnumerationError, httpx.HTTPError) as error:
+            except (EnumerationError, httpx.HTTPError) as error:
                 summary.albums_failed += 1
-                self._log.error("Failed to enumerate album %s: %s", album_id, _describe_error(error))
+                self._log.error("Failed to enumerate album %s: %s", album_id, _describe_error(error, ALBUM_PERMISSIONS))
                 continue
 
             summary.albums_seen += 1
@@ -106,25 +169,54 @@ class AlbumImporter:
                 album_directory = self._resolve_album_directory(album)
 
             for asset in assets:
-                result = self._import_asset(album, asset, album_directory)
-                if result == "imported":
-                    summary.assets_imported += 1
-                elif result == "conflict":
-                    summary.assets_conflicted += 1
-                else:
-                    summary.assets_skipped += 1
+                self._count(summary, self._import_asset(album_id, album, asset, album_directory))
 
-        log = self._log.info if summary.succeeded else self._log.error
+        self._log_summary(summary)
+        return summary
+
+    @staticmethod
+    def _count(summary: SyncSummary, result: str) -> None:
+        if result == "imported":
+            summary.assets_imported += 1
+        elif result == "conflict":
+            summary.assets_conflicted += 1
+        elif result == "failed":
+            summary.assets_failed += 1
+        else:
+            summary.assets_skipped += 1
+
+    def _log_summary(self, summary: SyncSummary) -> None:
+        status = "finished" if summary.succeeded else "finished with errors"
+        if not summary.succeeded:
+            log = self._log.error
+        elif summary.assets_failed or summary.assets_unverified:
+            log = self._log.warning
+        else:
+            log = self._log.info
+        if self._is_library:
+            log(
+                "Sync %s: source=library imported=%s skipped=%s conflicted=%s failed_downloads=%s "
+                "not_owned=%s unverified_owner=%s failed_enumeration=%s",
+                status,
+                summary.assets_imported,
+                summary.assets_skipped,
+                summary.assets_conflicted,
+                summary.assets_failed,
+                summary.assets_not_owned,
+                summary.assets_unverified,
+                summary.library_failed,
+            )
+            return
         log(
-            "Sync %s: albums=%s imported=%s skipped=%s conflicted=%s failed_albums=%s",
-            "finished" if summary.succeeded else "finished with errors",
+            "Sync %s: albums=%s imported=%s skipped=%s conflicted=%s failed_downloads=%s failed_albums=%s",
+            status,
             summary.albums_seen,
             summary.assets_imported,
             summary.assets_skipped,
             summary.assets_conflicted,
+            summary.assets_failed,
             summary.albums_failed,
         )
-        return summary
 
     def run_forever(self) -> None:
         while True:
@@ -203,8 +295,14 @@ class AlbumImporter:
         self._state.save_album_mapping(album_id, target_relpath, album_name)
         return target_relpath
 
-    def _import_asset(self, album: dict[str, Any], asset: dict[str, Any], album_directory: str | None) -> str:
-        album_id = album["id"]
+    def _import_asset(
+        self,
+        album_id: str,
+        album: dict[str, Any] | None,
+        asset: dict[str, Any],
+        album_directory: str | None,
+    ) -> str:
+        """Export one asset. `album_id` is the state scope; `album` is None for library exports."""
         asset_id = asset["id"]
 
         if self._is_deleted_or_trashed_asset(asset):
@@ -220,19 +318,28 @@ class AlbumImporter:
             if target_path.exists():
                 return "skipped"
 
-        if deduplication_mode == "global":
-            imported_elsewhere = self._state.get_imported_asset_anywhere(asset_id)
-            if imported_elsewhere and imported_elsewhere.target_relpath:
-                existing_path = self._config.paths.target_root / imported_elsewhere.target_relpath
-                if existing_path.exists() and imported_elsewhere.album_id != album_id:
-                    self._log.info(
-                        "Skipping asset %s for album %s because it was already imported for album %s",
-                        asset_id,
-                        album_id,
-                        imported_elsewhere.album_id,
-                    )
-                    self._state.save_asset_import(album_id, asset_id, imported_elsewhere.target_relpath, "skipped_existing_asset")
-                    return "skipped"
+        # Library exports always reuse files exported under any scope (album or
+        # library), so switching an existing profile between modes copies nothing twice.
+        if deduplication_mode == "global" or (self._is_library and deduplication_mode != "none"):
+            imported_elsewhere = next(
+                (
+                    candidate
+                    for candidate in self._state.get_imported_assets_anywhere(asset_id)
+                    if candidate.album_id != album_id
+                    and candidate.target_relpath
+                    and (self._config.paths.target_root / candidate.target_relpath).exists()
+                ),
+                None,
+            )
+            if imported_elsewhere is not None and imported_elsewhere.target_relpath:
+                self._log.debug(
+                    "Skipping asset %s for %s because it was already imported for %s",
+                    asset_id,
+                    _describe_scope(album_id),
+                    _describe_scope(imported_elsewhere.album_id),
+                )
+                self._state.save_asset_import(album_id, asset_id, imported_elsewhere.target_relpath, "skipped_existing_asset")
+                return "skipped"
 
         asset_date = resolve_asset_date(asset)
         original_filename = resolve_original_filename(asset)
@@ -240,6 +347,7 @@ class AlbumImporter:
 
         try:
             target_path = self._resolve_target_path(
+                album_id=album_id,
                 album=album,
                 asset_id=asset_id,
                 asset=asset,
@@ -250,7 +358,9 @@ class AlbumImporter:
                 record=record,
             )
         except TemplateRenderError as error:
-            self._log.warning("Skipping asset %s in album %s because a template failed: %s", asset_id, album_id, error)
+            self._log.warning(
+                "Skipping asset %s in %s because a template failed: %s", asset_id, _describe_scope(album_id), error
+            )
             self._state.save_asset_import(album_id, asset_id, None, "skipped_template_error")
             return "skipped"
 
@@ -264,6 +374,9 @@ class AlbumImporter:
             return "imported"
 
         final_relpath = str(target_path.relative_to(self._config.paths.target_root))
+        # When restoring a missing file to its recorded path, keep that path if the
+        # download fails, so a later retry restores it there instead of rendering a new one.
+        retry_relpath = final_relpath if record and record.target_relpath == final_relpath else None
         try:
             self._download_to_target(asset_id, target_path, asset_date)
         except httpx.HTTPStatusError as error:
@@ -273,12 +386,12 @@ class AlbumImporter:
                 asset_id,
                 status_code,
             )
-            self._state.save_asset_import(album_id, asset_id, None, f"skipped_download_http_{status_code}")
-            return "skipped"
+            self._state.save_asset_import(album_id, asset_id, retry_relpath, f"skipped_download_http_{status_code}")
+            return "failed"
         except httpx.HTTPError as error:
             self._log.warning("Skipping asset %s because download request failed: %s", asset_id, error)
-            self._state.save_asset_import(album_id, asset_id, None, "skipped_download_error")
-            return "skipped"
+            self._state.save_asset_import(album_id, asset_id, retry_relpath, "skipped_download_error")
+            return "failed"
 
         self._state.save_asset_import(album_id, asset_id, final_relpath, "imported")
         self._log.info("Imported asset %s -> %s", asset_id, target_path)
@@ -298,7 +411,8 @@ class AlbumImporter:
     def _resolve_target_path(
         self,
         *,
-        album: dict[str, Any],
+        album_id: str,
+        album: dict[str, Any] | None,
         asset_id: str,
         asset: dict[str, Any],
         asset_date: datetime,
@@ -307,14 +421,15 @@ class AlbumImporter:
         ext: str,
         record: AssetImportRecord | None,
     ) -> Path | None:
-        album_id = album["id"]
         if record and record.target_relpath:
             previous_path = self._config.paths.target_root / record.target_relpath
             if not previous_path.exists() or record.status == "imported":
                 return previous_path
 
         directory = album_directory
-        if directory is None:
+        if directory is None and album is None:
+            directory = self._renderer.render_asset_folder(asset=asset, asset_date=asset_date)
+        elif directory is None:
             directory = self._renderer.render_asset_folder(
                 asset=asset,
                 asset_date=asset_date,
@@ -351,7 +466,7 @@ class AlbumImporter:
             if not candidate.exists():
                 return candidate
 
-        raise RuntimeError(f"Unable to find a collision-free target path for asset {asset_id} in album {album_id}")
+        raise RuntimeError(f"Unable to find a collision-free target path for asset {asset_id} in {_describe_scope(album_id)}")
 
     def _download_to_target(self, asset_id: str, target_path: Path, asset_date: datetime) -> None:
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -377,12 +492,16 @@ class AlbumImporter:
                 temporary_path.unlink(missing_ok=True)
 
 
-def _describe_error(error: Exception) -> str:
+def _describe_scope(scope_id: str) -> str:
+    return "the library" if scope_id == LIBRARY_SCOPE_ID else f"album {scope_id}"
+
+
+def _describe_error(error: Exception, permissions: str = ALBUM_PERMISSIONS) -> str:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         hint = ""
         if status in {401, 403}:
-            hint = " (check the API key and its permissions: album.read, asset.read, asset.download)"
+            hint = f" (check the API key and its permissions: {permissions})"
         return f"Immich returned HTTP {status} for {error.request.method} {error.request.url.path}{hint}"
     return str(error) or error.__class__.__name__
 

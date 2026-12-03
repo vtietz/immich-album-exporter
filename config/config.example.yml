@@ -5,6 +5,10 @@ immich:
   request_timeout_seconds: 60
 
 selection:
+  # albums: export selected albums (default). library: export every asset owned by
+  # the account behind the credentials, also outside albums; requires
+  # templates.asset_folder. See docs/CONFIGURATION.MD#library-exports.
+  source: albums
   mode: owned_or_shared
   user_id: ${IMMICH_SELECTION_USER_ID:}
   start_date: ${IMMICH_SELECTION_START_DATE:}
@@ -48,3 +52,10 @@ behavior:
 #       api_key: ${IMMICH_API_KEY_BOB}
 #     selection:
 #       mode: owned
+#   - name: carol
+#     immich:
+#       api_key: ${IMMICH_API_KEY_CAROL}
+#     selection:
+#       source: library
+#     templates:
+#       asset_folder: "{{ asset_date.strftime('%Y') }}"

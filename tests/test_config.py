@@ -303,3 +303,81 @@ def test_load_configs_lets_user_disable_top_level_asset_folder(tmp_path: Path) -
 
     assert alice.templates.asset_folder == "{{ asset_date.year }}"
     assert bob.templates.asset_folder is None
+
+
+LIBRARY_TEMPLATES = "\ntemplates:\n  asset_folder: \"{{ asset_date.strftime('%Y') }}\"\n"
+
+
+def test_load_config_defaults_selection_source_to_albums(tmp_path: Path) -> None:
+    config = load_config(_write_config(tmp_path, _minimal_immich_block()))
+
+    assert config.selection.source == "albums"
+
+
+def test_load_config_accepts_library_source_with_asset_folder(tmp_path: Path) -> None:
+    content = _minimal_immich_block() + "\nselection:\n  source: Library\n  user_id: user-1\n" + LIBRARY_TEMPLATES
+
+    config = load_config(_write_config(tmp_path, content))
+
+    assert config.selection.source == "library"
+    assert config.selection.user_id == "user-1"
+
+
+def test_load_config_rejects_unknown_selection_source(tmp_path: Path) -> None:
+    content = _minimal_immich_block() + "\nselection:\n  source: timeline\n"
+
+    with pytest.raises(ValueError, match="selection.source"):
+        load_config(_write_config(tmp_path, content))
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ("\nselection:\n  source: library\n", "templates.asset_folder is required"),
+        (
+            "\nselection:\n  source: library\ntemplates:\n  asset_folder: \"{{ asset_date.year }}/{{ album_title }}\"\n",
+            "may not use album variables \\(album_title\\)",
+        ),
+        (
+            "\nselection:\n  source: library\n  include_album_ids: [a]\n" + LIBRARY_TEMPLATES,
+            "include_album_ids must be empty",
+        ),
+        (
+            "\nselection:\n  source: library\n  exclude_album_ids: [a]\n" + LIBRARY_TEMPLATES,
+            "exclude_album_ids must be empty",
+        ),
+        (
+            "\nselection:\n  source: library\n  start_date: 2026-01-01\n" + LIBRARY_TEMPLATES,
+            "start_date",
+        ),
+        (
+            "\nselection:\n  source: library\nbehavior:\n  deduplication_mode: none\n" + LIBRARY_TEMPLATES,
+            "deduplication_mode",
+        ),
+    ],
+)
+def test_load_config_rejects_album_only_settings_in_library_source(tmp_path: Path, extra: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        load_config(_write_config(tmp_path, _minimal_immich_block() + extra))
+
+
+def test_load_configs_lets_one_user_export_the_library(tmp_path: Path) -> None:
+    users = """
+  - name: vincent
+    immich: { api_key: vincent-secret }
+  - name: juliane
+    immich: { api_key: juliane-secret }
+    selection: { source: library }
+    templates:
+      asset_folder: "{{ asset_date.strftime('%Y') }}"
+"""
+    configs = load_configs(_write_config(tmp_path, _multi_user_config(users)))
+
+    assert [(c.name, c.selection.source) for c in configs] == [("vincent", "albums"), ("juliane", "library")]
+
+
+def test_load_config_accepts_unquoted_yaml_start_date(tmp_path: Path) -> None:
+    config = load_config(_write_config(tmp_path, _minimal_immich_block() + "\nselection:\n  start_date: 2026-01-01\n"))
+
+    assert config.selection.start_date is not None
+    assert (config.selection.start_date.year, config.selection.start_date.month, config.selection.start_date.day) == (2026, 1, 1)

@@ -14,6 +14,7 @@ immich:
   request_timeout_seconds: 60
 
 selection:
+  source: albums
   mode: owned_or_shared
   user_id: ${IMMICH_SELECTION_USER_ID:}
   start_date: ${IMMICH_SELECTION_START_DATE:}
@@ -66,11 +67,19 @@ Immich API key used for authentication.
 
 Immich API keys are user-scoped. The key belongs to the user account that created it, so the exporter can only access albums and assets visible to that account.
 
-Required permissions for this exporter:
+Required permissions for album exports (`selection.source: albums`, the default):
 
 - `album.read`: list albums and read album details
 - `asset.read`: enumerate album assets via `POST /api/search/metadata`; required for Immich v3, which no longer embeds assets in album responses
 - `asset.download`: download original files
+
+Required permissions for library exports (`selection.source: library`):
+
+- `user.read`: identify the account behind the key (`GET /api/users/me`), so that only assets it owns are exported
+- `asset.read`: enumerate the library via `POST /api/search/metadata`
+- `asset.download`: download original files
+
+`album.read` is not needed for library exports. A key with all four permissions works for both modes.
 
 The exporter does not need write, delete, or admin permissions. If `asset.read` is missing on Immich v3, populated albums are reported as failed (never as empty) and `sync-once` exits with status `1`.
 
@@ -100,9 +109,22 @@ Increase this if your server is slow or large original downloads take longer to 
 
 ## selection
 
+### `selection.source`
+
+Chooses what a profile exports.
+
+- Required: no
+- Type: `albums` or `library`
+- Default: `albums`
+
+Behavior:
+
+- `albums`: export the albums picked by `selection.mode` and the other album filters below. This is the behavior of all earlier releases.
+- `library`: export every photo and video owned by the account behind the profile's credentials, whether or not it is in an album. See [Library exports](#library-exports).
+
 ### `selection.mode`
 
-Controls which albums are considered visible for export.
+Controls which albums are considered visible for export. Ignored when `selection.source` is `library`.
 
 - Required: no
 - Type: `owned`, `shared`, or `owned_or_shared`
@@ -129,6 +151,8 @@ This is a single user ID, not an array.
 If omitted, the exporter works with whatever albums are visible to the authenticated account. It does not bypass Immich visibility rules and it does not automatically see albums from every user on the server.
 
 If you need finer selection across multiple albums, use `selection.include_album_ids` and `selection.exclude_album_ids`.
+
+With `selection.source: library`, `selection.user_id` is optional and acts as a safety check: if it is set and the credentials belong to a different user, the run fails before anything is downloaded. This catches an API key that was pasted into the wrong profile.
 
 ### `selection.start_date`
 
@@ -167,6 +191,82 @@ Optional denylist of album IDs.
 - Default: `[]`
 
 Albums in this list are skipped even if they otherwise match the selection mode.
+
+## Library exports
+
+With `selection.source: library`, a profile backs up the whole library of its own Immich account, including assets that are in no album. Each profile uses its own API key, target directory and export history.
+
+```yaml
+users:
+  - name: juliane.kluge
+    immich:
+      api_key: ${IMMICH_JULIANE_API_KEY:}
+    selection:
+      source: library
+    paths:
+      target_root: /juliane-pictures
+      state_db_path: /data/juliane-year.db
+    templates:
+      asset_folder: "{{ asset_date.strftime('%Y') }}"
+      filename: "{{ original_stem }}{{ collision_suffix }}{{ ext }}"
+    behavior:
+      deduplication_mode: global
+```
+
+### What is exported
+
+The exporter reads the account behind the credentials (`GET /api/users/me`) and then enumerates the library page by page through `POST /api/search/metadata`, without an album filter.
+
+| Asset | Exported? |
+| --- | --- |
+| Timeline photos and videos owned by the account | yes |
+| Archived assets owned by the account | yes |
+| Assets in several albums | yes, once |
+| External-library assets owned by the account | yes |
+| Partner assets (shown in the timeline through partner sharing) | no, owned by another account |
+| Assets of other users in shared albums | no, not part of the library search |
+| Trashed or deleted assets | no |
+| Locked-folder assets | no. Immich returns them only to a session unlocked with the PIN code, and the exporter does not request them |
+| Hidden assets (the video part of a Live Photo) | no. The still image is exported, the motion video is not. Album exports behave the same way |
+
+Before downloading, every asset's `ownerId` is compared with the account's ID. Assets owned by another account are skipped and counted as `not_owned`. An asset whose owner Immich does not report is skipped with a warning and counted as `unverified_owner`.
+
+### Settings that do not apply
+
+Library exports have no album. Therefore:
+
+- `templates.asset_folder` is required. It may use `asset` and `asset_date`, but not the album variables (`album`, `album_date`, `album_title`, `album_slug`, `album_display_title`).
+- `selection.include_album_ids`, `selection.exclude_album_ids` and `selection.start_date` must be empty. They are rejected rather than silently ignored.
+- `behavior.deduplication_mode` must be `global` or `album`. `none` is rejected, because it would download the whole library again on every run.
+- `selection.mode`, `templates.folder`, `behavior.ignored_album_patterns` and `behavior.freeze_album_directory` are ignored.
+
+In multi-user configs, a user inherits these settings from the top level. Override them in the user entry if the top level sets album filters, for example with `include_album_ids: []`.
+
+### Failures and retries
+
+- The library is enumerated completely before anything is downloaded. If a page fails (HTTP or network error, missing permission, malformed response), nothing is downloaded, the run summary shows `failed_enumeration=1`, and `sync-once` exits with status `1`. The next run starts over.
+- A failed download is counted as `failed_downloads` in the run summary and is retried on the next run. It does not change the exit status, the same as in album exports.
+- If an exported file is deleted from the target, it is downloaded again to its recorded path on the next run.
+- Assets that later leave the library (trashed, deleted, or moved to the locked folder) keep their exported files. The exporter never deletes anything.
+- Immich pages by offset. If the library changes while a run is enumerating it, an asset can be missed in that run. It is picked up by the next run.
+
+The run summary looks like this:
+
+```text
+[juliane.kluge] Sync finished: source=library imported=12 skipped=4810 conflicted=0 failed_downloads=0 not_owned=0 unverified_owner=0 failed_enumeration=0
+```
+
+### Switching an existing profile to library exports
+
+You can switch a profile that already exports albums to library exports without clearing its target directory or state database:
+
+1. Add the `user.read` permission to the profile's API key, or create a new key with `user.read`, `asset.read` and `asset.download` in the same Immich account.
+2. Set `selection.source: library` and a `templates.asset_folder` that uses no album variables. Keep `paths.target_root`, `paths.state_db_path` and the user `name` unchanged, because the export history is stored per name.
+3. Run `sync-once` once with `behavior.dry_run: true` to check the selection, then once without it.
+
+The exporter matches assets by their Immich asset ID across album and library exports. An asset that was already exported for any album stays at its existing path and is not downloaded again, even if the new `templates.asset_folder` would put it elsewhere. Only owned assets that were not exported before are downloaded, into the new layout. A second run without changes downloads nothing. Switching back to `albums` reuses the library exports the same way, as long as `behavior.deduplication_mode` is `global`.
+
+Files from albums owned by other users stay in the target directory. Library exports do not track or remove them.
 
 ## poll
 
@@ -363,6 +463,8 @@ Behavior:
 - `album`: deduplicate only within the same album ID
 - `none`: disable asset-ID deduplication checks
 
+With `selection.source: library`, `global` and `album` behave the same way: each asset is exported once, and files already exported for any album are reused. `none` is not allowed there.
+
 ### `behavior.ignored_album_patterns`
 
 Album-name patterns to skip before import.
@@ -387,7 +489,7 @@ Useful for validating selection and path templates before a real run.
 
 ## users
 
-Optional. Exports albums for several Immich users from one container and one config file.
+Optional. Exports albums or libraries for several Immich users from one container and one config file.
 
 Without `users`, the file describes a single user exactly as shown above. With `users`, the top-level sections act as shared defaults, and each entry is deep-merged on top of them:
 

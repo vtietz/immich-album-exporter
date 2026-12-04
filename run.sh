@@ -88,6 +88,7 @@ case "${1:-}" in
     compose build immich-album-exporter
     docker run --rm --user root --entrypoint sh \
       -v "$ROOT_DIR/tests:/tests:ro" \
+      -v "$ROOT_DIR/examples:/examples:ro" \
       immich-album-exporter:local -c '
         set -e
         pip install --quiet --no-cache-dir --root-user-action=ignore pytest pytest-httpx >/dev/null

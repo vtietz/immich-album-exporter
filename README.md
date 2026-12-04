@@ -1,21 +1,39 @@
 # Immich Album Exporter
 
-Exports albums owned by or shared with a configured Immich user into a local folder structure using configurable folder and filename templates, while preserving timestamps and leaving the originals in Immich untouched.
+Backs up photos and videos from Immich into a plain folder structure on your own disk: either a user's complete library or selected albums. Files are the original downloads with their capture timestamps, named and sorted by templates you control. Nothing in Immich is changed, and nothing in the target is ever deleted.
 
-## What It Does
+Use it to keep an independent, browsable copy of your Immich library on a NAS, an external drive or any folder that your regular backup tool picks up.
 
-- Reads albums from Immich using an API key or access token.
-- Selects albums owned by a user, shared with a user, or both.
-- Can instead back up a user's whole library, including assets that are in no album (see [Configuration: library exports](docs/CONFIGURATION.MD#library-exports)).
-- Can sort a library export into `YEAR/<album>/` folders with a `No Album` fallback, and move existing exports into a new layout without downloading them again (see [Configuration: album folders](docs/CONFIGURATION.MD#album-folders)).
-- Supports several Immich users from one container, each with their own API key and target tree (see [Configuration: users](docs/CONFIGURATION.MD#users)).
-- Can ignore albums created before a configured start date.
-- Exports photos and videos into a target volume using configurable folder and filename templates.
-- Preserves file timestamps on exported files based on Immich metadata.
-- Freezes the first resolved album directory so later album renames in Immich do not reshuffle existing folders.
-- Tracks imports in SQLite to avoid re-importing the same album asset repeatedly.
-- Never deletes assets in Immich or in the target library.
+## Two Ways to Export
+
+| | Library backup | Album export |
+| --- | --- | --- |
+| Config | `selection.source: library` | `selection.source: albums` (default) |
+| What | every photo and video the account owns, including assets in no album | albums owned by or shared with the account, optionally filtered |
+| Layout | by capture date, e.g. `2026/`, or by album with [album folders](docs/CONFIGURATION.MD#album-folders): `2026/Camera/`, `2026/No Album/` | one folder per album, e.g. `2026/2026-01-24 Winter Trip/` |
+| Each asset | exported once, even if it is in several albums (optionally hard-linked into every album folder) | exported per album (configurable with `deduplication_mode`) |
+| Details | [Library exports](docs/CONFIGURATION.MD#library-exports) | [selection](docs/CONFIGURATION.MD#selection) |
+
+Both modes can run side by side for several Immich users from one container, each with their own API key and target folder (see [users](docs/CONFIGURATION.MD#users)).
+
+### What a library backup includes
+
+- Included: timeline and archived photos and videos owned by the account, also from external libraries.
+- Not included: partner assets and other users' assets in shared albums (they belong to another account and are backed up with that account's key), trashed assets, locked-folder assets, and the motion video part of Live Photos.
+- Only the media files are exported. Immich metadata such as descriptions, faces, tags and favorites is not written to the target. Folder names can use album names and EXIF fields through templates.
+
+See [What is exported](docs/CONFIGURATION.MD#what-is-exported) for the full list.
+
+## Features
+
+- Runs as a worker on a fixed interval or a cron schedule, or once with `sync-once`.
+- Incremental: tracks every exported asset in SQLite and downloads only what is new. Files deleted from the target are downloaded again.
+- Folder and filename templates (Jinja2) with album, date and EXIF variables.
+- Preserves file timestamps based on Immich metadata.
 - Never overwrites by default. Collisions can be configured to append, skip, or overwrite.
+- Never deletes assets in Immich or files in the target, also not when assets are removed from Immich.
+- Album exports: select owned and/or shared albums, include or exclude album IDs, ignore albums by name pattern (default `#*`) or by creation date. The first album folder is frozen so later renames in Immich do not reshuffle existing folders.
+- Library backups: `migrate-layout` moves existing files into a new layout, for example after enabling album folders, without downloading them again.
 
 ## Immich Compatibility
 
@@ -26,6 +44,28 @@ Tested against Immich `v3.3.5` and `v2.7.5` in CI (see `./run.sh test` below), a
 - If an album cannot be enumerated completely (missing permission, HTTP or network error, malformed response, pagination problem, or a count that stays inconsistent after 3 attempts because the album keeps changing), that album is reported as failed, nothing is written for it, and the other albums continue. `sync-once` then exits with status `1`. The worker logs the error and retries on its next scheduled run.
 
 ## Default Layout
+
+### Library backup
+
+A library backup has no default folder template: set `templates.asset_folder`. A typical setup sorts by capture year and keeps the original file names:
+
+```yaml
+selection:
+  source: library
+templates:
+  asset_folder: "{{ asset_date.strftime('%Y') }}"
+  filename: "{{ original_stem }}{{ collision_suffix }}{{ ext }}"
+```
+
+```text
+2026/
+  IMG_0001.jpg
+  PXL_20260124_091504.mp4
+```
+
+With [album folders](docs/CONFIGURATION.MD#album-folders) enabled, the default becomes `YEAR/<album>/`, with a `No Album` folder for assets in no album.
+
+### Album export
 
 The default folder template is:
 
@@ -48,7 +88,7 @@ With an album called `2026-01-24 Winter Trip`, the result will look like this:
     20260124_091504_01.jpg
 ```
 
-This accepts the simpler `YYYY/YYYY-MM-DD Album Title` convention you preferred and stays safe across Windows and Unix path rules.
+The layout is safe across Windows and Unix path rules.
 
 ## Configuration
 

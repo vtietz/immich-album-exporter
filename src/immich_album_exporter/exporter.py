@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatch
 import logging
@@ -14,8 +14,9 @@ from typing import Any
 from croniter import croniter
 import httpx
 
-from .album_folders import EligibleAlbum, album_folder_for, lookup_album_memberships, ordered_albums
+from .album_folders import EligibleAlbum, choose_album, lookup_album_memberships, ordered_albums
 from .config import AppConfig, PollConfig
+from .duplicates import DuplicateGroup, find_duplicate_groups, fingerprint
 from .immich_client import (
     AlbumIdentityError,
     EnumerationError,
@@ -53,6 +54,8 @@ class LibrarySnapshot:
     assets: list[dict[str, Any]]
     # Eligible albums per asset ID; None unless selection.album_folders is enabled.
     memberships: dict[str, list[EligibleAlbum]] | None = None
+    # Every asset of an eligible album by ID, including other users' assets.
+    album_assets: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -73,6 +76,8 @@ class SyncSummary:
     copies_created: int = 0
     # Entries not created because the filesystem cannot hard link (and link_fallback is none).
     links_failed: int = 0
+    # Library mode only. Own assets not exported separately because an identical one is.
+    duplicates_merged: int = 0
 
     @property
     def succeeded(self) -> bool:
@@ -162,7 +167,11 @@ class AlbumExporter:
         if album_folders.enabled:
             try:
                 snapshot.memberships = lookup_album_memberships(
-                    self._client, account_id, album_folders, self._config.behavior.ignored_album_patterns
+                    self._client,
+                    account_id,
+                    album_folders,
+                    self._config.behavior.ignored_album_patterns,
+                    album_assets=snapshot.album_assets,
                 )
             except (EnumerationError, httpx.HTTPError) as error:
                 # Without complete memberships no asset may be placed: any of them
@@ -192,10 +201,56 @@ class AlbumExporter:
             owned.append(asset)
         return owned
 
-    def album_folder(self, snapshot: LibrarySnapshot, asset_id: str) -> str | None:
+    def album_folder(self, snapshot: LibrarySnapshot, asset_id: str, aliases: list[str] | None = None) -> str | None:
+        """Folder of an asset; with `aliases` (identical assets), their albums count as well."""
         if snapshot.memberships is None:
             return None
-        return album_folder_for(asset_id, snapshot.memberships, self._config.selection.album_folders)
+        settings = self._config.selection.album_folders
+        albums = _merged_albums(snapshot, [asset_id, *(aliases or [])])
+        return choose_album(albums, settings.priority).name if albums else settings.fallback
+
+    def find_duplicates(
+        self, snapshot: LibrarySnapshot, owned: list[dict[str, Any]], *, force: bool = False, read_only: bool = False
+    ) -> list[DuplicateGroup]:
+        """Groups of identical originals among `owned` and, with `include_shared`, other users' copies in eligible albums.
+
+        `read_only` computes missing hashes without caching them.
+        """
+        if not force and not self._config.behavior.deduplicate_identical_assets:
+            return []
+        owned_ids = {asset["id"] for asset in owned}
+        candidates = [asset for asset in owned if not self._is_deleted_or_trashed_asset(asset)]
+        # Other users' assets may sit in owned albums too; they only count with include_shared.
+        foreign = snapshot.album_assets.values() if self._config.selection.album_folders.include_shared else []
+        for asset in foreign:
+            owner_id = asset.get("ownerId")
+            if asset["id"] in owned_ids or not isinstance(owner_id, str) or owner_id == snapshot.account_id:
+                continue
+            if not self._is_deleted_or_trashed_asset(asset):
+                candidates.append(asset)
+        persist = not read_only and not self._config.behavior.dry_run
+        return find_duplicate_groups(
+            candidates, snapshot.account_id, lambda asset: self._hash_bytes(asset, persist=persist)
+        )
+
+    def _hash_bytes(self, asset: dict[str, Any], *, persist: bool) -> str | None:
+        """SHA-1 of an asset's current original bytes: cached for its current fingerprint, or streamed.
+
+        Exported files are not used: they may hold an older version of a changed original.
+        """
+        asset_id = asset["id"]
+        key = fingerprint(asset)
+        cached = self._state.get_content_hash(asset_id, key)
+        if cached is not None:
+            return cached
+        try:
+            digest = self._client.hash_asset_original(asset_id)
+        except httpx.HTTPError as error:
+            self._log.warning("Cannot compare asset %s with identical candidates: %s", asset_id, _describe_error(error))
+            return None
+        if persist:
+            self._state.save_content_hash(asset_id, key, digest)
+        return digest
 
     def render_library_folder(self, asset: dict[str, Any], album_folder: str | None) -> str:
         """Relative folder a library asset is exported to under the current templates."""
@@ -213,16 +268,36 @@ class AlbumExporter:
 
         pending = {move.asset_id for move in self._state.pending_moves()}
         self._link_failure_reported = False
-        for asset in self.owned_assets(snapshot, summary):
-            if asset["id"] in pending:
+        owned = self.owned_assets(snapshot, summary)
+        group_of = {asset_id: group for group in self.find_duplicates(snapshot, owned) for asset_id in group.ids}
+        handled: set[str] = set()
+        for asset in owned:
+            group = group_of.get(asset["id"])
+            if group is not None:
+                if asset["id"] in handled:
+                    summary.duplicates_merged += 1
+                    continue
+                handled.update(group.ids)
+                # Export the preferred copy (an own asset); the others are identical.
+                asset = group.members[0]
+                self._log.debug(
+                    "Asset %s has identical copies %s; exporting it once", asset["id"], ", ".join(group.ids[1:])
+                )
+            ids = group.ids if group is not None else [asset["id"]]
+            if pending.intersection(ids):
                 self._log.warning("Skipping asset %s because a layout move for it is unfinished", asset["id"])
                 summary.assets_failed += 1
                 continue
             if self._is_all_albums:
-                self._export_to_all_albums(snapshot, asset, summary)
+                self._export_to_all_albums(snapshot, asset, summary, aliases=ids[1:])
                 continue
             result = self._import_asset(
-                LIBRARY_SCOPE_ID, None, asset, None, album_folder=self.album_folder(snapshot, asset["id"])
+                LIBRARY_SCOPE_ID,
+                None,
+                asset,
+                None,
+                album_folder=self.album_folder(snapshot, asset["id"], ids[1:]),
+                aliases=ids[1:],
             )
             self._count(summary, result)
 
@@ -289,9 +364,9 @@ class AlbumExporter:
         else:
             log = self._log.info
         if self._is_library:
-            links = ""
+            links = f" duplicates_merged={summary.duplicates_merged}" if summary.duplicates_merged else ""
             if self._is_all_albums:
-                links = (
+                links += (
                     f" linked={summary.links_created} copied={summary.copies_created}"
                     f" failed_links={summary.links_failed}"
                 )
@@ -405,9 +480,15 @@ class AlbumExporter:
         album_directory: str | None,
         *,
         album_folder: str | None = None,
+        aliases: list[str] | None = None,
     ) -> str:
-        """Export one asset. `album_id` is the state scope; `album` is None for library exports."""
+        """Export one asset. `album_id` is the state scope; `album` is None for library exports.
+
+        `aliases` are assets with identical bytes: a file exported for any of them
+        counts as this asset's file, and they serve as download fallbacks.
+        """
         asset_id = asset["id"]
+        aliases = aliases or []
 
         if self._is_deleted_or_trashed_asset(asset):
             self._log.info("Skipping asset %s because it is marked deleted/trashed in Immich", asset_id)
@@ -428,8 +509,9 @@ class AlbumExporter:
             imported_elsewhere = next(
                 (
                     candidate
-                    for candidate in self._state.get_imported_assets_anywhere(asset_id)
-                    if candidate.album_id != album_id
+                    for candidate_id in [asset_id, *aliases]
+                    for candidate in self._state.get_imported_assets_anywhere(candidate_id)
+                    if (candidate.album_id != album_id or candidate.asset_id != asset_id)
                     and candidate.target_relpath
                     and (self._config.paths.target_root / candidate.target_relpath).exists()
                 ),
@@ -437,10 +519,11 @@ class AlbumExporter:
             )
             if imported_elsewhere is not None and imported_elsewhere.target_relpath:
                 self._log.debug(
-                    "Skipping asset %s for %s because it was already imported for %s",
+                    "Skipping asset %s for %s because it was already imported for %s%s",
                     asset_id,
                     _describe_scope(album_id),
                     _describe_scope(imported_elsewhere.album_id),
+                    "" if imported_elsewhere.asset_id == asset_id else f" as identical asset {imported_elsewhere.asset_id}",
                 )
                 self._state.save_asset_import(album_id, asset_id, imported_elsewhere.target_relpath, "skipped_existing_asset")
                 return "skipped"
@@ -483,7 +566,7 @@ class AlbumExporter:
         # download fails, so a later retry restores it there instead of rendering a new one.
         retry_relpath = final_relpath if record and record.target_relpath == final_relpath else None
         try:
-            self._download_to_target(asset_id, target_path, asset_date)
+            self._download_to_target(asset_id, target_path, asset_date, fallback_ids=aliases)
         except httpx.HTTPStatusError as error:
             status_code = error.response.status_code
             self._log.warning(
@@ -504,22 +587,27 @@ class AlbumExporter:
 
     # -- layout: all_albums ---------------------------------------------------------
 
-    def _all_albums_entries(self, snapshot: LibrarySnapshot, asset_id: str) -> list[tuple[str, str]]:
-        """(state scope, album folder) of every entry an asset should have, primary album first."""
+    def _all_albums_entries(self, snapshot: LibrarySnapshot, asset_ids: list[str]) -> list[tuple[str, str]]:
+        """(state scope, album folder) of every entry an asset (and its identical copies) should have."""
         settings = self._config.selection.album_folders
-        albums = (snapshot.memberships or {}).get(asset_id)
+        albums = _merged_albums(snapshot, asset_ids)
         if not albums:
             return [(ALL_ALBUMS_FALLBACK_SCOPE_ID, settings.fallback)]
         return [(ALL_ALBUMS_SCOPE_PREFIX + album.id, album.name) for album in ordered_albums(albums, settings.priority)]
 
-    def _export_to_all_albums(self, snapshot: LibrarySnapshot, asset: dict[str, Any], summary: SyncSummary) -> None:
+    def _export_to_all_albums(
+        self, snapshot: LibrarySnapshot, asset: dict[str, Any], summary: SyncSummary, aliases: list[str] | None = None
+    ) -> None:
         """Give an asset one file in every eligible album folder (or the fallback folder).
 
         The asset is downloaded at most once; every other entry is a hard link to a
         surviving copy. Recorded paths are kept: a missing file is recreated at its
         recorded path, and entries of albums the asset left are not touched.
+        `aliases` are assets with identical bytes: their albums get an entry too,
+        their files count as copies of this asset, and they are download fallbacks.
         """
         asset_id = asset["id"]
+        aliases = aliases or []
         if self._is_deleted_or_trashed_asset(asset):
             self._log.info("Skipping asset %s because it is marked deleted/trashed in Immich", asset_id)
             summary.assets_skipped += 1
@@ -529,12 +617,17 @@ class AlbumExporter:
         dry_run = self._config.behavior.dry_run
         # Every tracked file of this asset that still exists, under any scope.
         surviving: list[str] = []
-        for record in self._state.get_imported_assets_anywhere(asset_id):
-            if record.target_relpath and record.target_relpath not in surviving and (root / record.target_relpath).is_file():
-                surviving.append(record.target_relpath)
+        for candidate_id in [asset_id, *aliases]:
+            for record in self._state.get_imported_assets_anywhere(candidate_id):
+                if record.target_relpath and record.target_relpath not in surviving and (root / record.target_relpath).is_file():
+                    surviving.append(record.target_relpath)
 
         asset_date = resolve_asset_date(asset)
-        for scope, album_folder in self._all_albums_entries(snapshot, asset_id):
+        for scope, album_folder in self._all_albums_entries(snapshot, [asset_id, *aliases]):
+            if any(self._has_entry(scope, alias) for alias in aliases):
+                # An identical asset already has this album's entry: no second copy (no _01).
+                summary.assets_skipped += 1
+                continue
             record = self._state.get_asset_import(scope, asset_id)
             target_relpath: str | None = None
             if record and record.target_relpath:
@@ -592,7 +685,7 @@ class AlbumExporter:
                     continue
                 target_relpath = target_path.relative_to(root).as_posix()
 
-            result = self._create_entry(scope, asset_id, target_relpath, surviving, asset_date)
+            result = self._create_entry(scope, asset_id, target_relpath, surviving, asset_date, aliases)
             if result == "download_failed":
                 # Without a copy no other entry can be created either; the next run retries.
                 summary.assets_failed += 1
@@ -612,7 +705,13 @@ class AlbumExporter:
                 surviving.append(target_relpath)
 
     def _create_entry(
-        self, scope: str, asset_id: str, target_relpath: str, surviving: list[str], asset_date: datetime
+        self,
+        scope: str,
+        asset_id: str,
+        target_relpath: str,
+        surviving: list[str],
+        asset_date: datetime,
+        aliases: list[str] | None = None,
     ) -> str:
         """Create one entry from a surviving copy, or by downloading if there is none."""
         root = self._config.paths.target_root
@@ -632,7 +731,7 @@ class AlbumExporter:
 
         if not sources:
             try:
-                self._download_to_target(asset_id, target_path, asset_date)
+                self._download_to_target(asset_id, target_path, asset_date, fallback_ids=aliases or [])
             except httpx.HTTPStatusError as error:
                 status_code = error.response.status_code
                 self._log.warning(
@@ -689,6 +788,15 @@ class AlbumExporter:
             return "copied"
         self._log.warning("Could not copy asset %s to %s: %s", asset_id, target_relpath, other_error)
         return "failed"
+
+    def _has_entry(self, scope: str, asset_id: str) -> bool:
+        record = self._state.get_asset_import(scope, asset_id)
+        return bool(
+            record
+            and record.status == "imported"
+            and record.target_relpath
+            and (self._config.paths.target_root / record.target_relpath).is_file()
+        )
 
     def _entry_taken(self, scope: str, asset_id: str, target_relpath: str) -> str:
         """Another file took the name after it was chosen: release it; the next run picks a new one."""
@@ -790,13 +898,28 @@ class AlbumExporter:
 
         raise RuntimeError(f"Unable to find a collision-free target path for asset {asset_id} in {_describe_scope(album_id)}")
 
-    def _download_to_target(self, asset_id: str, target_path: Path, asset_date: datetime) -> None:
+    def _download_to_target(
+        self, asset_id: str, target_path: Path, asset_date: datetime, fallback_ids: list[str] | None = None
+    ) -> None:
+        """Download the original of `asset_id`, or, if Immich cannot serve it, of an identical asset."""
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=target_path.parent, suffix=".part", delete=False) as temporary:
             temporary_path = Path(temporary.name)
 
         try:
-            self._client.download_asset(asset_id, temporary_path)
+            candidates = [asset_id, *(fallback_ids or [])]
+            for index, candidate in enumerate(candidates):
+                try:
+                    self._client.download_asset(candidate, temporary_path)
+                except httpx.HTTPError as error:
+                    if index == len(candidates) - 1:
+                        raise
+                    self._log.warning(
+                        "Cannot download asset %s (%s); trying its identical copy %s",
+                        candidate, _describe_error(error), candidates[index + 1],
+                    )
+                    continue
+                break
             if self._config.behavior.preserve_file_timestamps:
                 timestamp = asset_date.timestamp()
                 temporary_path.touch(exist_ok=True)
@@ -810,6 +933,11 @@ class AlbumExporter:
         finally:
             if temporary_path.exists():
                 temporary_path.unlink(missing_ok=True)
+
+
+def _merged_albums(snapshot: LibrarySnapshot, asset_ids: list[str]) -> list[EligibleAlbum]:
+    memberships = snapshot.memberships or {}
+    return [album for asset_id in asset_ids for album in memberships.get(asset_id, [])]
 
 
 def _describe_scope(scope_id: str) -> str:
@@ -828,14 +956,14 @@ def _describe_error(error: Exception, permissions: str = ALBUM_PERMISSIONS) -> s
     return str(error) or error.__class__.__name__
 
 
-def build_exporter(config: AppConfig) -> tuple[AlbumExporter, ImmichClient, StateStore]:
+def build_exporter(config: AppConfig, *, read_only_state: bool = False) -> tuple[AlbumExporter, ImmichClient, StateStore]:
     client = ImmichClient(
         config.immich.base_url,
         api_key=config.immich.api_key,
         access_token=config.immich.access_token,
         timeout=config.immich.request_timeout_seconds,
     )
-    state = StateStore(config.paths.state_db_path, profile=config.profile)
+    state = StateStore(config.paths.state_db_path, profile=config.profile, read_only=read_only_state)
     renderer = TemplateRenderer(
         config.templates.folder,
         config.templates.filename,

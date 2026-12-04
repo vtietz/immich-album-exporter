@@ -29,6 +29,14 @@ class FakeAsset:
     deleted_at: str | None = None
     content: bytes = b""
     owner_id: str | None = "user-1"
+    # Optional fields, only reported when set.
+    checksum: str | None = None
+    checksum_algorithm: str | None = None
+    library_id: str | None = None
+    is_offline: bool | None = None
+    file_size: int | None = None
+    created_at: str | None = None
+    file_modified_at: str | None = None
 
     def to_response(self) -> dict[str, Any]:
         response: dict[str, Any] = {
@@ -43,6 +51,17 @@ class FakeAsset:
         }
         if self.owner_id is not None:
             response["ownerId"] = self.owner_id
+        optional = {
+            "checksum": self.checksum,
+            "checksumAlgorithm": self.checksum_algorithm,
+            "libraryId": self.library_id,
+            "isOffline": self.is_offline,
+            "createdAt": self.created_at,
+            "fileModifiedAt": self.file_modified_at,
+        }
+        response.update({key: value for key, value in optional.items() if value is not None})
+        if self.file_size is not None:
+            response["exifInfo"]["fileSizeInByte"] = self.file_size
         return response
 
 

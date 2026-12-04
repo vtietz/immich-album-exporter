@@ -43,12 +43,19 @@ class StateStore:
     so each user's export tree is tracked (and deduplicated) independently.
     """
 
-    def __init__(self, database_path: Path, profile: str = DEFAULT_PROFILE) -> None:
-        database_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, database_path: Path, profile: str = DEFAULT_PROFILE, *, read_only: bool = False) -> None:
+        """With `read_only`, the database is opened read-only and must already exist; nothing is written."""
         self._profile = profile
-        self._connection = sqlite3.connect(database_path, timeout=30)
+        if read_only:
+            if not database_path.is_file():
+                raise FileNotFoundError(f"State database {database_path} does not exist")
+            self._connection = sqlite3.connect(f"{database_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+        else:
+            database_path.parent.mkdir(parents=True, exist_ok=True)
+            self._connection = sqlite3.connect(database_path, timeout=30)
         self._connection.row_factory = sqlite3.Row
-        self._init_db()
+        if not read_only:
+            self._init_db()
 
     def close(self) -> None:
         self._connection.close()
@@ -116,6 +123,31 @@ class StateStore:
         )
         self._connection.commit()
 
+    # -- content hashes of assets without a content checksum ---------------------------
+    def get_content_hash(self, asset_id: str, fingerprint: str) -> str | None:
+        if not self._has_table("content_hashes"):
+            # A read-only database written by an older version.
+            return None
+        row = self._connection.execute(
+            "SELECT sha1 FROM content_hashes WHERE profile = ? AND asset_id = ? AND fingerprint = ?",
+            (self._profile, asset_id, fingerprint),
+        ).fetchone()
+        return None if row is None else str(row["sha1"])
+
+    def save_content_hash(self, asset_id: str, fingerprint: str, sha1: str) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO content_hashes (profile, asset_id, fingerprint, sha1, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(profile, asset_id) DO UPDATE SET
+              fingerprint = excluded.fingerprint,
+              sha1 = excluded.sha1,
+              updated_at = excluded.updated_at
+            """,
+            (self._profile, asset_id, fingerprint, sha1, _timestamp()),
+        )
+        self._connection.commit()
+
     # -- layout migration journal ----------------------------------------------------
     def begin_move(self, asset_id: str, old_relpath: str, new_relpath: str) -> None:
         """Record a file move before it happens, so an interruption can be resumed."""
@@ -167,6 +199,11 @@ class StateStore:
             "DELETE FROM layout_moves WHERE profile = ? AND asset_id = ?", (self._profile, move.asset_id)
         )
         self._connection.commit()
+
+    def _has_table(self, name: str) -> bool:
+        return self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone() is not None
 
     def _init_db(self) -> None:
         self._connection.executescript(_SCHEMA)
@@ -239,5 +276,13 @@ _SCHEMA = "\n".join(_TABLE_DDL.values()) + """
               old_relpath TEXT NOT NULL,
               new_relpath TEXT NOT NULL,
               created_at TEXT NOT NULL,
+              PRIMARY KEY (profile, asset_id)
+            );
+            CREATE TABLE IF NOT EXISTS content_hashes (
+              profile TEXT NOT NULL,
+              asset_id TEXT NOT NULL,
+              fingerprint TEXT NOT NULL,
+              sha1 TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
               PRIMARY KEY (profile, asset_id)
             );"""

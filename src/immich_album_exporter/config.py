@@ -273,6 +273,8 @@ class BehaviorConfig:
     deduplication_mode: DeduplicationMode = "global"
     ignored_album_patterns: list[str] = field(default_factory=lambda: ["#*"])
     dry_run: bool = False
+    # Library exports: treat assets with identical original bytes as one asset.
+    deduplicate_identical_assets: bool = True
 
 
 @dataclass(slots=True)
@@ -444,6 +446,9 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
                 default=["#*"],
             ),
             dry_run=_as_bool(expanded.get("behavior", {}).get("dry_run"), False),
+            deduplicate_identical_assets=_as_bool(
+                expanded.get("behavior", {}).get("deduplicate_identical_assets"), True
+            ),
         ),
         name=name,
     )

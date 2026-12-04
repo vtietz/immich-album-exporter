@@ -29,6 +29,7 @@ def lookup_album_memberships(
     account_id: str,
     settings: AlbumFoldersConfig,
     ignored_patterns: list[str],
+    album_assets: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[EligibleAlbum]]:
     """Return the eligible albums of every asset that is in at least one.
 
@@ -36,6 +37,7 @@ def lookup_album_memberships(
     with it. Albums matching `ignored_patterns` are not eligible. Any failure
     raises (`EnumerationError` or `httpx.HTTPError`): a partial result could put
     an asset into the fallback folder although it is in an album that failed.
+    If `album_assets` is given, it receives every eligible album asset by ID.
     """
     mode = "owned_or_shared" if settings.include_shared else "owned"
     memberships: dict[str, list[EligibleAlbum]] = {}
@@ -53,6 +55,8 @@ def lookup_album_memberships(
         eligible = EligibleAlbum(id=album["id"], name=album_name(album))
         for asset in client.get_album_assets(album):
             memberships.setdefault(asset["id"], []).append(eligible)
+            if album_assets is not None:
+                album_assets.setdefault(asset["id"], asset)
     return memberships
 
 
@@ -72,13 +76,3 @@ def choose_album(albums: list[EligibleAlbum], priority: list[str]) -> EligibleAl
     """Pick one album deterministically: priority list first, then name, then ID."""
     return ordered_albums(albums, priority)[0]
 
-
-def album_folder_for(
-    asset_id: str,
-    memberships: dict[str, list[EligibleAlbum]],
-    settings: AlbumFoldersConfig,
-) -> str:
-    albums = memberships.get(asset_id)
-    if not albums:
-        return settings.fallback
-    return choose_album(albums, settings.priority).name

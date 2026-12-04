@@ -362,6 +362,34 @@ Add `--user NAME` (repeatable) to migrate only some users. Profiles that are not
 - Every move is recorded in the state database before the file is touched. If the migration is interrupted, run it again: unfinished moves are completed first, without losing or duplicating files. A sync also completes unfinished moves before it downloads anything.
 - All files must be on the same filesystem as `paths.target_root`, because files are moved, not copied. A move never replaces anything at the destination, not even a dangling symlink: it uses a hard link, or an atomic no-replace rename (`renameat2`) on filesystems without hard links. If the filesystem supports neither, the file stays where it is and is counted as `failed`.
 
+### Identical originals under different asset IDs
+
+The same photo can exist more than once in Immich under different asset IDs, for example once as a phone upload and once in an external (family) library, or once in your account and once in another family member's account. Library exports treat such assets as one photo (`behavior.deduplicate_identical_assets`, default `true`):
+
+- Assets count as identical only if their original bytes have the same SHA-1. Matching names, dates or sizes alone never merge assets.
+  - For uploads, Immich reports a SHA-1 of the file content. It is used directly, with no extra download.
+  - External-library assets may only have a path-based checksum. Their bytes are hashed instead, but only when their file size matches another asset. The original is streamed from Immich without being saved. Exported files are not used for this, since they may hold an older version of a changed original. Results are cached in the state database and computed again only when Immich reports a change to the file (modification time, path, size or checksum).
+- Candidates are the assets you own. With `album_folders.include_shared: true`, other users' assets in eligible albums count too. Without it, other users' assets are never used, not even when they are in an album you own. Groups without an asset you own are ignored.
+- The bytes are stored once. Your own upload is preferred, then your oldest upload, before library copies and other users' copies. If Immich cannot serve the preferred copy, the next identical copy is downloaded instead.
+- The album memberships of all copies are merged. With `layout: all_albums`, the photo gets an entry in every album of every copy, all hard links of one file. With `layout: single`, the merged albums decide its one folder. A folder that already holds a file of any copy gets no second one, so no `IMG_1234_01.jpg` appears for identical bytes.
+- Existing files are never moved or removed. If earlier runs exported two identical copies, both stay. Use `duplicates-report` to find them.
+
+#### Reporting existing duplicates (`duplicates-report`)
+
+```bash
+./run.sh duplicates-report --output /data/duplicates.csv   # or --user NAME
+```
+
+This only reads Immich, the state database (opened read-only, no hashes are cached) and the target. Profiles without a state database are skipped. It writes one CSV row per exported file of a duplicate group, and one per copy that has no exported file. Columns: `user`, `group_sha1`, `asset_id`, `preferred`, `owner` (`self` or `other:<id>`), `source` (`upload` or `external_library`), `checksum` (`immich` or `hashed`), `original_file_name`, `file`, `action`. Every exported file is hashed and compared with the group's SHA-1 before a removal is suggested. The `action` column suggests how to clean up each folder by hand:
+
+- `keep`: the file to keep in its folder. The preferred copy's file wins, then the shortest name.
+- `remove_copy`: a separate copy of the same bytes in the same folder, such as the `_01` file.
+- `remove_link`: a second name in the same folder that is a hard link of the kept file. It takes no extra space.
+- `modified`: the file's bytes differ from the original, for example because it was edited or replaced locally. It is never suggested for removal.
+- `not_exported`: this copy has no exported file.
+
+After you delete `remove_copy` and `remove_link` files, sync does not recreate them, because an identical file remains in that folder. Files of identical copies in different folders are not reported for removal: each album keeps its entry.
+
 ### Switching an existing profile to library exports
 
 You can switch a profile that already exports albums to library exports without clearing its target directory or state database:
@@ -570,6 +598,18 @@ Behavior:
 - `none`: disable asset-ID deduplication checks
 
 With `selection.source: library`, `global` and `album` behave the same way: each asset is exported once, and files already exported for any album are reused. `none` is not allowed there.
+
+This setting compares asset IDs only. Different asset IDs with identical bytes are handled by `behavior.deduplicate_identical_assets`.
+
+### `behavior.deduplicate_identical_assets`
+
+Library exports only: export assets with identical original bytes once, under the merged album memberships of all copies. See [Identical originals under different asset IDs](#identical-originals-under-different-asset-ids).
+
+- Required: no
+- Type: boolean
+- Default: `true`
+
+Set it to `false` to export every asset ID separately, as before. It has no effect on album exports.
 
 ### `behavior.ignored_album_patterns`
 

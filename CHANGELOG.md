@@ -4,6 +4,8 @@ One line per change: `- YYYY-MM-DD: description`. Newest first.
 
 ## Unreleased
 
+- 2026-12-04: Add `duplicates-report` command: a read-only CSV of identical originals and their exported files, for local cleanup.
+- 2026-12-04: Library exports store identical originals under different asset IDs (compared by content SHA-1) once and merge their album memberships (`behavior.deduplicate_identical_assets`, default on).
 - 2026-12-04: Add an annotated example config for a shared album export plus per-person library backups in `examples/`.
 
 ## 0.7.0 (2026-12-04)

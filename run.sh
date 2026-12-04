@@ -73,6 +73,11 @@ case "${1:-}" in
     # Preview by default; pass --apply to move files, --user NAME to limit to one user.
     run_dev python -m immich_album_exporter migrate-layout --config /config/config.yml "${@:2}"
     ;;
+  duplicates-report)
+    # Read-only: CSV of identical originals and their exported files. Pass --user NAME
+    # to limit to one user, --output /data/duplicates.csv to write a file.
+    run_dev python -m immich_album_exporter duplicates-report --config /config/config.yml "${@:2}"
+    ;;
   unit-test)
     run_dev pytest
     ;;
@@ -130,6 +135,8 @@ Commands:
   sync       Run a one-off sync
   migrate-layout [--apply] [--user NAME]
              Preview (or apply) moving existing library exports into the current layout
+  duplicates-report [--user NAME] [--output FILE]
+             List identical originals and their exported files as CSV (changes nothing)
   unit-test  Run pytest inside the dev container
   image-test Run the unit tests against the package installed in the runtime image
   dev-shell  Open a shell inside the dev container with the repo mounted

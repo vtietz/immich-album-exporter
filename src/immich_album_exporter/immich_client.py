@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,15 @@ class ImmichClient:
             with destination.open("wb") as handle:
                 for chunk in response.iter_bytes():
                     handle.write(chunk)
+
+    def hash_asset_original(self, asset_id: str) -> str:
+        """Return the hex SHA-1 of an asset's original bytes, streaming them without saving."""
+        digest = hashlib.sha1()
+        with self._client.stream("GET", f"assets/{asset_id}/original") as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                digest.update(chunk)
+        return digest.hexdigest()
 
     def _get_album_list(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         payload = self._get_json("albums", params=params)

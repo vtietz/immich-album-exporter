@@ -34,6 +34,7 @@ See [What is exported](docs/CONFIGURATION.MD#what-is-exported) for the full list
 - Never deletes assets in Immich or files in the target, also not when assets are removed from Immich.
 - Album exports: select owned and/or shared albums, include or exclude album IDs, ignore albums by name pattern (default `#*`) or by creation date. The first album folder is frozen so later renames in Immich do not reshuffle existing folders.
 - Library backups: `migrate-layout` moves existing files into a new layout, for example after enabling album folders, without downloading them again.
+- Library backups: identical originals under different asset IDs (for example an upload and its external-library copy) are stored once and placed in the albums of every copy. `duplicates-report` lists earlier duplicate files for local cleanup.
 
 ## Immich Compatibility
 

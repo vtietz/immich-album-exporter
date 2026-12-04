@@ -26,6 +26,13 @@ class AssetImportRecord:
     status: str
 
 
+@dataclass(slots=True)
+class PendingMove:
+    asset_id: str
+    old_relpath: str
+    new_relpath: str
+
+
 DEFAULT_PROFILE = "default"
 
 
@@ -109,6 +116,58 @@ class StateStore:
         )
         self._connection.commit()
 
+    # -- layout migration journal ----------------------------------------------------
+    def begin_move(self, asset_id: str, old_relpath: str, new_relpath: str) -> None:
+        """Record a file move before it happens, so an interruption can be resumed."""
+        self._connection.execute(
+            """
+            INSERT INTO layout_moves (profile, asset_id, old_relpath, new_relpath, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(profile, asset_id) DO UPDATE SET
+              old_relpath = excluded.old_relpath,
+              new_relpath = excluded.new_relpath,
+              created_at = excluded.created_at
+            """,
+            (self._profile, asset_id, old_relpath, new_relpath, _timestamp()),
+        )
+        self._connection.commit()
+
+    def pending_moves(self) -> list[PendingMove]:
+        rows = self._connection.execute(
+            "SELECT asset_id, old_relpath, new_relpath FROM layout_moves WHERE profile = ? ORDER BY created_at, asset_id",
+            (self._profile,),
+        ).fetchall()
+        return [PendingMove(**dict(row)) for row in rows]
+
+    def complete_move(self, move: PendingMove, library_scope_id: str) -> None:
+        """Point every record of the moved file at its new path and close the journal entry."""
+        now = _timestamp()
+        with self._connection:
+            self._connection.execute(
+                "UPDATE asset_imports SET target_relpath = ?, updated_at = ? WHERE profile = ? AND target_relpath = ?",
+                (move.new_relpath, now, self._profile, move.old_relpath),
+            )
+            self._connection.execute(
+                """
+                INSERT INTO asset_imports (profile, album_id, asset_id, target_relpath, status, imported_at, updated_at)
+                VALUES (?, ?, ?, ?, 'imported', ?, ?)
+                ON CONFLICT(profile, album_id, asset_id) DO UPDATE SET
+                  target_relpath = excluded.target_relpath,
+                  status = 'imported',
+                  updated_at = excluded.updated_at
+                """,
+                (self._profile, library_scope_id, move.asset_id, move.new_relpath, now, now),
+            )
+            self._connection.execute(
+                "DELETE FROM layout_moves WHERE profile = ? AND asset_id = ?", (self._profile, move.asset_id)
+            )
+
+    def abandon_move(self, move: PendingMove) -> None:
+        self._connection.execute(
+            "DELETE FROM layout_moves WHERE profile = ? AND asset_id = ?", (self._profile, move.asset_id)
+        )
+        self._connection.commit()
+
     def _init_db(self) -> None:
         self._connection.executescript(_SCHEMA)
         self._connection.commit()
@@ -173,4 +232,12 @@ _MIGRATED_TABLES = {
     "asset_imports": ["album_id", "asset_id", "target_relpath", "status", "imported_at", "updated_at"],
 }
 
-_SCHEMA = "\n".join(_TABLE_DDL.values())
+_SCHEMA = "\n".join(_TABLE_DDL.values()) + """
+            CREATE TABLE IF NOT EXISTS layout_moves (
+              profile TEXT NOT NULL,
+              asset_id TEXT NOT NULL,
+              old_relpath TEXT NOT NULL,
+              new_relpath TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              PRIMARY KEY (profile, asset_id)
+            );"""

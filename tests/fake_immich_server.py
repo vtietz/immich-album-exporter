@@ -123,8 +123,8 @@ class FakeImmichServer:
             response["albumUsers"] = [owner, *members]
         return response
 
-    def _visible_albums(self) -> list[FakeAlbum]:
-        return [a for a in self.albums.values() if a.owner_id == self.auth_user_id or self.auth_user_id in a.member_ids]
+    def _visible_albums(self, user_id: str) -> list[FakeAlbum]:
+        return [a for a in self.albums.values() if a.owner_id == user_id or user_id in a.member_ids]
 
     def _user_for(self, request: httpx.Request) -> str:
         return self.api_keys.get(request.headers.get("x-api-key", ""), self.auth_user_id)
@@ -161,18 +161,19 @@ class FakeImmichServer:
 
     def _list_albums(self, request: httpx.Request) -> httpx.Response:
         params = request.url.params
-        albums = self._visible_albums()
+        user_id = self._user_for(request)
+        albums = self._visible_albums(user_id)
         if self.legacy:
             shared = params.get("shared")
             if shared == "true":
                 albums = [a for a in albums if a.member_ids]
             else:
-                albums = [a for a in albums if a.owner_id == self.auth_user_id]
+                albums = [a for a in albums if a.owner_id == user_id]
         else:
             if params.get("isOwned") == "true":
-                albums = [a for a in albums if a.owner_id == self.auth_user_id]
+                albums = [a for a in albums if a.owner_id == user_id]
             elif params.get("isOwned") == "false":
-                albums = [a for a in albums if a.owner_id != self.auth_user_id]
+                albums = [a for a in albums if a.owner_id != user_id]
             if params.get("isShared") == "true":
                 albums = [a for a in albums if a.member_ids]
         return httpx.Response(200, json=[self._album_response(a, with_assets=False) for a in albums])

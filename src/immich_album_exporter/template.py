@@ -76,15 +76,20 @@ class TemplateRenderer:
         album: dict[str, Any] | None = None,
         album_date: datetime | None = None,
         album_title: str | None = None,
+        album_folder: str | None = None,
     ) -> str:
         """Render the folder of one asset.
 
         Without an album (library exports) only `asset` and `asset_date` are
         defined; referencing an album variable then fails like any missing field.
+        Library exports with album folders additionally define `album_folder`,
+        a single sanitized path segment.
         """
         if self._asset_folder_template is None:
             raise ValueError("templates.asset_folder is not configured")
         context: dict[str, Any] = {"asset": asset, "asset_date": asset_date}
+        if album_folder is not None:
+            context["album_folder"] = sanitize_segment(album_folder)
         if album is not None and album_date is not None and album_title is not None:
             context.update(
                 album=album,

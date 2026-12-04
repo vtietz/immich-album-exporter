@@ -69,6 +69,10 @@ case "${1:-}" in
   sync)
     run_dev python -m immich_album_exporter sync-once --config /config/config.yml
     ;;
+  migrate-layout)
+    # Preview by default; pass --apply to move files, --user NAME to limit to one user.
+    run_dev python -m immich_album_exporter migrate-layout --config /config/config.yml "${@:2}"
+    ;;
   unit-test)
     run_dev pytest
     ;;
@@ -124,6 +128,8 @@ Commands:
   down       Stop the importer stack
   logs       Follow importer logs
   sync       Run a one-off sync
+  migrate-layout [--apply] [--user NAME]
+             Preview (or apply) moving existing library exports into the current layout
   unit-test  Run pytest inside the dev container
   image-test Run the unit tests against the package installed in the runtime image
   dev-shell  Open a shell inside the dev container with the repo mounted

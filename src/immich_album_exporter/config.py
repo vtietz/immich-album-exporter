@@ -70,6 +70,35 @@ def _parse_selection_source(value: Any) -> SelectionSource:
 
 
 ALBUM_TEMPLATE_VARIABLES = {"album", "album_date", "album_title", "album_slug", "album_display_title"}
+ALBUM_FOLDER_VARIABLE = "album_folder"
+DEFAULT_ALBUM_FOLDER_TEMPLATE = "{{ asset_date.strftime('%Y') }}/{{ album_folder }}"
+
+
+def _template_variables(template: str, field_name: str) -> set[str]:
+    try:
+        return set(meta.find_undeclared_variables(Environment().parse(template)))
+    except TemplateSyntaxError as error:
+        raise ValueError(f"Invalid {field_name}: {error}") from error
+
+
+def _parse_album_folders(value: Any) -> AlbumFoldersConfig:
+    if value is None:
+        return AlbumFoldersConfig()
+    if not isinstance(value, dict):
+        raise ValueError("Invalid selection.album_folders: expected a mapping")
+    unknown = set(value) - {"enabled", "include_shared", "priority", "fallback"}
+    if unknown:
+        raise ValueError(f"Invalid keys in selection.album_folders: {', '.join(sorted(map(str, unknown)))}")
+
+    fallback = value.get("fallback", AlbumFoldersConfig().fallback)
+    if not isinstance(fallback, str) or not fallback.strip(" ."):
+        raise ValueError("Invalid selection.album_folders.fallback: expected a non-empty folder name")
+    return AlbumFoldersConfig(
+        enabled=_as_bool(value.get("enabled"), False),
+        include_shared=_as_bool(value.get("include_shared"), False),
+        priority=_parse_string_list(value.get("priority"), "selection.album_folders.priority"),
+        fallback=fallback.strip(),
+    )
 
 
 def _validate_library_source(config: AppConfig) -> None:
@@ -85,19 +114,28 @@ def _validate_library_source(config: AppConfig) -> None:
     if config.behavior.deduplication_mode == "none":
         problems.append("behavior.deduplication_mode must be global or album (none would export everything again on every run)")
 
+    album_folders = selection.album_folders
+    if album_folders.enabled and config.templates.asset_folder is None:
+        config.templates.asset_folder = DEFAULT_ALBUM_FOLDER_TEMPLATE
+
     asset_folder = config.templates.asset_folder
     if asset_folder is None:
         problems.append("templates.asset_folder is required, for example \"{{ asset_date.strftime('%Y') }}\"")
     else:
-        try:
-            referenced = meta.find_undeclared_variables(Environment().parse(asset_folder))
-        except TemplateSyntaxError as error:
-            raise ValueError(f"Invalid templates.asset_folder: {error}") from error
+        referenced = _template_variables(asset_folder, "templates.asset_folder")
         album_variables = sorted(referenced & ALBUM_TEMPLATE_VARIABLES)
         if album_variables:
             problems.append(
                 "templates.asset_folder may not use album variables (" + ", ".join(album_variables) + ")"
+                + (f"; use {ALBUM_FOLDER_VARIABLE} with selection.album_folders instead" if album_folders.enabled else "")
             )
+        if album_folders.enabled and ALBUM_FOLDER_VARIABLE not in referenced:
+            problems.append(
+                f"selection.album_folders is enabled, so templates.asset_folder must use {ALBUM_FOLDER_VARIABLE}, "
+                f"for example \"{DEFAULT_ALBUM_FOLDER_TEMPLATE}\""
+            )
+        if not album_folders.enabled and ALBUM_FOLDER_VARIABLE in referenced:
+            problems.append(f"templates.asset_folder uses {ALBUM_FOLDER_VARIABLE}, which requires selection.album_folders.enabled: true")
 
     if problems:
         raise ValueError("selection.source is library, but " + "; ".join(problems))
@@ -138,6 +176,16 @@ class ImmichConfig:
 
 
 @dataclass(slots=True)
+class AlbumFoldersConfig:
+    """Album-aware folders for library exports (`selection.album_folders`)."""
+
+    enabled: bool = False
+    include_shared: bool = False
+    priority: list[str] = field(default_factory=list)
+    fallback: str = "No Album"
+
+
+@dataclass(slots=True)
 class SelectionConfig:
     source: SelectionSource = "albums"
     mode: SelectionMode = "owned_or_shared"
@@ -145,6 +193,7 @@ class SelectionConfig:
     start_date: datetime | None = None
     include_album_ids: list[str] = field(default_factory=list)
     exclude_album_ids: list[str] = field(default_factory=list)
+    album_folders: AlbumFoldersConfig = field(default_factory=AlbumFoldersConfig)
 
 
 @dataclass(slots=True)
@@ -331,6 +380,7 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
                 expanded.get("selection", {}).get("exclude_album_ids"),
                 "selection.exclude_album_ids",
             ),
+            album_folders=_parse_album_folders(expanded.get("selection", {}).get("album_folders")),
         ),
         poll=PollConfig(
             interval_seconds=(
@@ -368,4 +418,6 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
     )
     if config.selection.source == "library":
         _validate_library_source(config)
+    elif config.selection.album_folders.enabled:
+        raise ValueError("selection.album_folders requires selection.source: library")
     return config

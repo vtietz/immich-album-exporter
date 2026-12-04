@@ -14,6 +14,13 @@ selection:
   start_date: ${IMMICH_SELECTION_START_DATE:}
   include_album_ids: []
   exclude_album_ids: []
+  # Library exports only: sort files into YEAR/<album>/ or YEAR/No Album/.
+  # Requires album.read. See docs/CONFIGURATION.MD#album-folders.
+  # album_folders:
+  #   enabled: true
+  #   include_shared: false
+  #   priority: [Camera, Screenshots]
+  #   fallback: No Album
 
 poll:
   interval_seconds: 600

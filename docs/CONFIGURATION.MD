@@ -79,7 +79,7 @@ Required permissions for library exports (`selection.source: library`):
 - `asset.read`: enumerate the library via `POST /api/search/metadata`
 - `asset.download`: download original files
 
-`album.read` is not needed for library exports. A key with all four permissions works for both modes.
+`album.read` is not needed for library exports, unless [album folders](#album-folders) are enabled. A key with all four permissions works for both modes.
 
 The exporter does not need write, delete, or admin permissions. If `asset.read` is missing on Immich v3, populated albums are reported as failed (never as empty) and `sync-once` exits with status `1`.
 
@@ -238,7 +238,7 @@ Library exports have no album. Therefore:
 - `templates.asset_folder` is required. It may use `asset` and `asset_date`, but not the album variables (`album`, `album_date`, `album_title`, `album_slug`, `album_display_title`).
 - `selection.include_album_ids`, `selection.exclude_album_ids` and `selection.start_date` must be empty. They are rejected rather than silently ignored.
 - `behavior.deduplication_mode` must be `global` or `album`. `none` is rejected, because it would download the whole library again on every run.
-- `selection.mode`, `templates.folder`, `behavior.ignored_album_patterns` and `behavior.freeze_album_directory` are ignored.
+- `selection.mode`, `templates.folder` and `behavior.freeze_album_directory` are ignored. `behavior.ignored_album_patterns` is ignored unless [album folders](#album-folders) are enabled.
 
 In multi-user configs, a user inherits these settings from the top level. Override them in the user entry if the top level sets album filters, for example with `include_album_ids: []`.
 
@@ -255,6 +255,77 @@ The run summary looks like this:
 ```text
 [juliane.kluge] Sync finished: source=library imported=12 skipped=4810 conflicted=0 failed_downloads=0 not_owned=0 unverified_owner=0 failed_enumeration=0
 ```
+
+### Album folders
+
+Library exports can sort each file into a folder named after one of its albums, with a fallback folder for files in no album. The library stays the source of truth: every owned asset is exported exactly once, whether it is in no album, one album or several. Album membership only decides the folder.
+
+```text
+2026/
+  Camera/
+  Screenshots/
+  WhatsApp Images/
+  No Album/
+```
+
+```yaml
+selection:
+  source: library
+  album_folders:
+    enabled: true
+    include_shared: false
+    priority: [Camera, Screenshots]
+    fallback: No Album
+templates:
+  # Default when album_folders is enabled and asset_folder is not set:
+  # asset_folder: "{{ asset_date.strftime('%Y') }}/{{ album_folder }}"
+  filename: "{{ original_stem }}{{ collision_suffix }}{{ ext }}"
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Look up album memberships and provide `album_folder` to `templates.asset_folder`. Requires `selection.source: library`. |
+| `include_shared` | `false` | Also use albums that other users own and share with this account. By default only the account's own albums count. Either way, only assets the account owns are exported. |
+| `priority` | `[]` | Album names, matched case-insensitively, that win when an asset is in several eligible albums. Earlier entries win. |
+| `fallback` | `No Album` | Folder for assets that are in no eligible album. |
+
+`templates.asset_folder` must use `album_folder`, and `album_folder` may only be used with `album_folders.enabled: true`. The first folder is the capture year (`asset_date`), the same date that `templates.filename` uses.
+
+How the folder is chosen:
+
+1. The eligible albums are the account's own albums, plus shared albums with `include_shared: true`. Albums whose names match `behavior.ignored_album_patterns` (default `#*`) are never eligible.
+2. An asset in no eligible album goes to `fallback`.
+3. An asset in several eligible albums goes to the album that comes first in `priority`. If none of its albums is listed, or several have the same name, the alphabetically first name (case-insensitive) wins, then the lowest album ID. The same memberships always give the same folder.
+4. The album name is sanitized into one folder name: characters that are invalid on Windows or Unix, including `/` and `\`, become spaces, and leading or trailing dots and spaces are removed. An album that is also named like `fallback` shares that folder.
+
+The API key additionally needs `album.read`: `user.read`, `album.read`, `asset.read` and `asset.download`.
+
+If any eligible album cannot be read completely (HTTP or network error, missing permission, inconsistent count), nothing is exported in that run, because any asset could belong to the failed album. The run summary shows `failed_enumeration=1`, `sync-once` exits with status `1`, and the next run tries again. An asset is put into `fallback` only after every eligible album was read successfully.
+
+Once a file is exported, it stays at its recorded path. If an asset is added to another album later, or the priority list changes, the existing file does not move by itself. [`migrate-layout`](#moving-existing-exports-migrate-layout) moves it.
+
+### Moving existing exports (`migrate-layout`)
+
+When you change the layout of a library profile, for example by enabling album folders on a profile that so far exported into year folders, existing files stay where they are. New files use the new layout. To move the existing files as well, run `migrate-layout`. It moves files within the target directory and updates their tracked paths. Nothing is downloaded again.
+
+1. Stop the worker (`./run.sh down`), so no sync runs during the migration.
+2. Preview: `./run.sh migrate-layout`. This changes nothing. It logs every planned move, every collision, and a summary per user.
+3. Apply: `./run.sh migrate-layout --apply`.
+4. Start the worker again.
+
+Add `--user NAME` (repeatable) to migrate only some users. Profiles that are not library exports are skipped.
+
+```text
+[juliane] Layout migration preview (nothing changed; rerun with --apply): would_move=4810 in_place=0 collisions=3 left_in_place=0 not_exported=2 would_resume=0 failed=0
+```
+
+- The migration reads the library and the album memberships the same way a sync does. If that fails, nothing is moved (unfinished moves from an earlier run are not resumed either) and the command exits with status `1`.
+- Every exported file of an owned asset is moved to the folder the current templates produce for it. The file name stays the same. Files that are already in the right folder are counted as `in_place`. Files exported before by album exports of the same profile are moved too.
+- Assets with no exported file are counted as `not_exported`. The next sync downloads them.
+- Collisions: if the destination name is taken, the file gets a suffix (`IMG_0001_01.jpg`) under `collision_policy: append`. Under `skip` or `overwrite` it stays where it is and is counted as `left_in_place`. A migration never overwrites a file.
+- Folders that become empty are removed. Files are never deleted.
+- Every move is recorded in the state database before the file is touched. If the migration is interrupted, run it again: unfinished moves are completed first, without losing or duplicating files. A sync also completes unfinished moves before it downloads anything.
+- All files must be on the same filesystem as `paths.target_root`, because files are moved, not copied. A move never replaces anything at the destination, not even a dangling symlink: it uses a hard link, or an atomic no-replace rename (`renameat2`) on filesystems without hard links. If the filesystem supports neither, the file stays where it is and is counted as `failed`.
 
 ### Switching an existing profile to library exports
 

@@ -381,3 +381,43 @@ def test_load_config_accepts_unquoted_yaml_start_date(tmp_path: Path) -> None:
 
     assert config.selection.start_date is not None
     assert (config.selection.start_date.year, config.selection.start_date.month, config.selection.start_date.day) == (2026, 1, 1)
+
+
+def test_album_folders_default_to_year_and_album_folder(tmp_path: Path) -> None:
+    config_path = _write_config(
+        tmp_path,
+        _minimal_immich_block()
+        + "\nselection:\n  source: library\n  album_folders:\n    enabled: true\n    include_shared: yes\n"
+        "    priority: [Camera, Screenshots]\n",
+    )
+
+    config = load_config(config_path)
+
+    folders = config.selection.album_folders
+    assert (folders.enabled, folders.include_shared, folders.priority, folders.fallback) == (
+        True, True, ["Camera", "Screenshots"], "No Album",
+    )
+    assert config.templates.asset_folder == "{{ asset_date.strftime('%Y') }}/{{ album_folder }}"
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (
+            "\nselection:\n  source: library\n  album_folders: { enabled: true }\n" + LIBRARY_TEMPLATES,
+            "must use album_folder",
+        ),
+        (
+            "\nselection:\n  source: library\ntemplates:\n  asset_folder: \"{{ album_folder }}\"\n",
+            "requires selection.album_folders.enabled",
+        ),
+        ("\nselection:\n  album_folders: { enabled: true }\n", "requires selection.source: library"),
+        ("\nselection:\n  source: library\n  album_folders: { enabled: true, fallback: ' . ' }\n", "fallback"),
+        ("\nselection:\n  source: library\n  album_folders: { enabled: true, order: [] }\n", "Invalid keys"),
+    ],
+)
+def test_album_folders_reject_inconsistent_settings(tmp_path: Path, extra: str, message: str) -> None:
+    config_path = _write_config(tmp_path, _minimal_immich_block() + extra)
+
+    with pytest.raises(ValueError, match=message):
+        load_config(config_path)

@@ -7,6 +7,7 @@ Exports albums owned by or shared with a configured Immich user into a local fol
 - Reads albums from Immich using an API key or access token.
 - Selects albums owned by a user, shared with a user, or both.
 - Can instead back up a user's whole library, including assets that are in no album (see [Configuration: library exports](docs/CONFIGURATION.MD#library-exports)).
+- Can sort a library export into `YEAR/<album>/` folders with a `No Album` fallback, and move existing exports into a new layout without downloading them again (see [Configuration: album folders](docs/CONFIGURATION.MD#album-folders)).
 - Supports several Immich users from one container, each with their own API key and target tree (see [Configuration: users](docs/CONFIGURATION.MD#users)).
 - Can ignore albums created before a configured start date.
 - Exports photos and videos into a target volume using configurable folder and filename templates.
@@ -125,7 +126,7 @@ Required permissions for this project:
 - `asset.read` — enumerate the assets of an album (`POST /api/search/metadata`); required since Immich v3, which no longer embeds assets in album responses
 - `asset.download` — download original files
 
-For library exports (`selection.source: library`), the key needs `user.read` instead of `album.read`, so that the exporter can check that every asset is owned by the key's account: `user.read`, `asset.read` and `asset.download`.
+For library exports (`selection.source: library`), the key needs `user.read` instead of `album.read`, so that the exporter can check that every asset is owned by the key's account: `user.read`, `asset.read` and `asset.download`. With album folders (`selection.album_folders`), it needs `album.read` as well.
 
 Upgrading from an earlier release: an existing key with only `album.read` and `asset.download` must additionally be granted `asset.read` when the server runs Immich v3. Without it every populated album is reported as failed (`HTTP 403 ... asset.read`) and nothing is exported; it is never treated as an empty album.
 

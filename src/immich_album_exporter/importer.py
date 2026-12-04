@@ -13,6 +13,7 @@ from typing import Any
 from croniter import croniter
 import httpx
 
+from .album_folders import EligibleAlbum, album_folder_for, lookup_album_memberships
 from .config import AppConfig, PollConfig
 from .immich_client import (
     AlbumIdentityError,
@@ -23,6 +24,7 @@ from .immich_client import (
     album_owner_id,
 )
 from .metadata import parse_datetime, resolve_album_date, resolve_asset_date, resolve_extension, resolve_original_filename
+from .moves import resume_pending_moves
 from .state import AssetImportRecord, StateStore
 from .template import TemplateRenderError, TemplateRenderer
 
@@ -35,6 +37,17 @@ LIBRARY_SCOPE_ID = "__library__"
 
 ALBUM_PERMISSIONS = "album.read, asset.read, asset.download"
 LIBRARY_PERMISSIONS = "user.read, asset.read, asset.download"
+ALBUM_FOLDER_PERMISSIONS = "user.read, album.read, asset.read, asset.download"
+
+
+@dataclass(slots=True)
+class LibrarySnapshot:
+    """A complete, successful enumeration of one account's library."""
+
+    account_id: str
+    assets: list[dict[str, Any]]
+    # Eligible albums per asset ID; None unless selection.album_folders is enabled.
+    memberships: dict[str, list[EligibleAlbum]] | None = None
 
 
 @dataclass(slots=True)
@@ -95,13 +108,25 @@ class AlbumImporter:
     def _is_library(self) -> bool:
         return self._config.selection.source == "library"
 
+    @property
+    def config(self) -> AppConfig:
+        return self._config
+
+    @property
+    def log(self) -> logging.LoggerAdapter:
+        return self._log
+
     def run_once(self) -> SyncSummary:
+        if not self._config.behavior.dry_run:
+            # Finish moves of an interrupted layout migration first, so their files
+            # are found at their new paths instead of being downloaded again.
+            resume_pending_moves(self._state, self._config.paths.target_root, LIBRARY_SCOPE_ID, self._log)
         if self._is_library:
             return self._run_library_once()
         return self._run_albums_once()
 
-    def _run_library_once(self) -> SyncSummary:
-        summary = SyncSummary()
+    def enumerate_library(self) -> LibrarySnapshot | None:
+        """Enumerate the library (and album memberships, if enabled) completely, or log why not."""
         try:
             account_id = self._client.get_my_user_id()
             expected_id = self._config.selection.user_id
@@ -113,23 +138,73 @@ class AlbumImporter:
             # Enumerate completely before downloading, like album exports.
             assets = self._client.get_library_assets()
         except (EnumerationError, httpx.HTTPError) as error:
-            summary.library_failed += 1
             self._log.error("Failed to enumerate the library: %s", _describe_error(error, LIBRARY_PERMISSIONS))
+            return None
+
+        snapshot = LibrarySnapshot(account_id=account_id, assets=assets)
+        album_folders = self._config.selection.album_folders
+        if album_folders.enabled:
+            try:
+                snapshot.memberships = lookup_album_memberships(
+                    self._client, account_id, album_folders, self._config.behavior.ignored_album_patterns
+                )
+            except (EnumerationError, httpx.HTTPError) as error:
+                # Without complete memberships no asset may be placed: any of them
+                # could be in the album that failed, so none goes to the fallback folder.
+                self._log.error(
+                    "Failed to look up album memberships; nothing is exported in this run: %s",
+                    _describe_error(error, ALBUM_FOLDER_PERMISSIONS),
+                )
+                return None
+        return snapshot
+
+    def owned_assets(self, snapshot: LibrarySnapshot, summary: SyncSummary | None = None) -> list[dict[str, Any]]:
+        owned: list[dict[str, Any]] = []
+        for asset in snapshot.assets:
+            owner_id = asset.get("ownerId")
+            if not isinstance(owner_id, str) or not owner_id:
+                if summary is not None:
+                    summary.assets_unverified += 1
+                self._log.warning("Skipping asset %s because Immich did not report its owner", asset["id"])
+                continue
+            if owner_id != snapshot.account_id:
+                # Partner assets appear in search results but belong to another account.
+                if summary is not None:
+                    summary.assets_not_owned += 1
+                self._log.debug("Skipping asset %s owned by user %s", asset["id"], owner_id)
+                continue
+            owned.append(asset)
+        return owned
+
+    def album_folder(self, snapshot: LibrarySnapshot, asset_id: str) -> str | None:
+        if snapshot.memberships is None:
+            return None
+        return album_folder_for(asset_id, snapshot.memberships, self._config.selection.album_folders)
+
+    def render_library_folder(self, asset: dict[str, Any], album_folder: str | None) -> str:
+        """Relative folder a library asset is exported to under the current templates."""
+        return self._renderer.render_asset_folder(
+            asset=asset, asset_date=resolve_asset_date(asset), album_folder=album_folder
+        )
+
+    def _run_library_once(self) -> SyncSummary:
+        summary = SyncSummary()
+        snapshot = self.enumerate_library()
+        if snapshot is None:
+            summary.library_failed += 1
             self._log_summary(summary)
             return summary
 
-        for asset in assets:
-            owner_id = asset.get("ownerId")
-            if not isinstance(owner_id, str) or not owner_id:
-                summary.assets_unverified += 1
-                self._log.warning("Skipping asset %s because Immich did not report its owner", asset["id"])
+        pending = {move.asset_id for move in self._state.pending_moves()}
+        for asset in self.owned_assets(snapshot, summary):
+            if asset["id"] in pending:
+                self._log.warning("Skipping asset %s because a layout move for it is unfinished", asset["id"])
+                summary.assets_failed += 1
                 continue
-            if owner_id != account_id:
-                # Partner assets appear in search results but belong to another account.
-                summary.assets_not_owned += 1
-                self._log.debug("Skipping asset %s owned by user %s", asset["id"], owner_id)
-                continue
-            self._count(summary, self._import_asset(LIBRARY_SCOPE_ID, None, asset, None))
+            result = self._import_asset(
+                LIBRARY_SCOPE_ID, None, asset, None, album_folder=self.album_folder(snapshot, asset["id"])
+            )
+            self._count(summary, result)
 
         self._log_summary(summary)
         return summary
@@ -301,6 +376,8 @@ class AlbumImporter:
         album: dict[str, Any] | None,
         asset: dict[str, Any],
         album_directory: str | None,
+        *,
+        album_folder: str | None = None,
     ) -> str:
         """Export one asset. `album_id` is the state scope; `album` is None for library exports."""
         asset_id = asset["id"]
@@ -356,6 +433,7 @@ class AlbumImporter:
                 original_filename=original_filename,
                 ext=ext,
                 record=record,
+                album_folder=album_folder,
             )
         except TemplateRenderError as error:
             self._log.warning(
@@ -420,6 +498,7 @@ class AlbumImporter:
         original_filename: str,
         ext: str,
         record: AssetImportRecord | None,
+        album_folder: str | None = None,
     ) -> Path | None:
         if record and record.target_relpath:
             previous_path = self._config.paths.target_root / record.target_relpath
@@ -428,7 +507,7 @@ class AlbumImporter:
 
         directory = album_directory
         if directory is None and album is None:
-            directory = self._renderer.render_asset_folder(asset=asset, asset_date=asset_date)
+            directory = self._renderer.render_asset_folder(asset=asset, asset_date=asset_date, album_folder=album_folder)
         elif directory is None:
             directory = self._renderer.render_asset_folder(
                 asset=asset,

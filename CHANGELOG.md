@@ -4,6 +4,8 @@ One line per change: `- YYYY-MM-DD: description`. Newest first.
 
 ## Unreleased
 
+- 2026-12-04: Add an annotated example config for a shared album export plus per-person library backups in `examples/`.
+
 ## 0.7.0 (2026-12-04)
 
 - 2026-12-04: Downloads never replace a file or dangling symlink that appears at the destination, also not in a race.

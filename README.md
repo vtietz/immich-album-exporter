@@ -98,6 +98,8 @@ If the defaults in the example config are fine for you, you can keep `config/con
 
 For a field-by-field explanation of every config parameter, see [docs/CONFIGURATION.MD](docs/CONFIGURATION.MD).
 
+For a complete real-world setup, see [examples/family-albums-and-library-backups.yml](examples/family-albums-and-library-backups.yml): one shared album export plus a full library backup for each of two people, with every album as a folder (hard-linked, so no extra disk space) and catch-all folders split by year.
+
 ```yaml
 immich:
   base_url: ${IMMICH_BASE_URL:http://immich-server:2283/api}

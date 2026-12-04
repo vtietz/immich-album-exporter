@@ -1,0 +1,126 @@
+# Example: shared album export plus a full library backup for each person
+#
+# What this config does:
+#
+# 1. "default" profile: exports albums (owned or shared) from the account behind
+#    IMMICH_API_KEY into /target. Each album becomes one folder such as
+#    "2025/07-14 Summer Holiday". The folder name is frozen when the album is
+#    first exported, so renaming the album in Immich later does not move files.
+#    Files are named by capture time, e.g. "20250714_153012.jpg".
+#
+# 2. "alice" and "bob" profiles: each backs up their whole Immich library,
+#    including photos that are in no album, into a folder of their own
+#    (/alice-pictures, /bob-pictures). Original filenames are kept.
+#    - A photo that is in an album goes to "Albums/<album name>/". If it is in
+#      several albums, it appears in each of them. It is downloaded once and
+#      the other entries are hard links, so they take no extra disk space.
+#    - Albums shared with the person also count as folders, but only photos
+#      the person owns are exported.
+#    - Typical "catch-all" folders (Camera, DCIM, Download(s), Recent) and
+#      photos in no album ("No Album") are split by year instead, e.g.
+#      "No Album/2024/IMG_1234.jpg", so they do not grow into one huge folder.
+#    - Every album is used, including ones starting with "#", because
+#      ignored_album_patterns is set to an empty list.
+#
+# All profiles sync one after another at 12:00 and 16:00 (container time zone).
+# Nothing is ever deleted, neither in Immich nor in the target folders.
+#
+# Requirements:
+# - Mount /target, /alice-pictures, /bob-pictures and /data as volumes in your
+#   compose file.
+# - Pass IMMICH_API_KEY (Alice's account) and IMMICH_BOB_API_KEY (Bob's account)
+#   into the container. Each key must be created inside that user's account.
+# - Replace the user_id values with the real Immich user IDs, or remove them.
+#   For library backups they are a safety check: the run stops if the API key
+#   belongs to a different user.
+# - Hard links need each target root to be on one filesystem that supports
+#   them (some SMB/FAT mounts do not). Set link_fallback: copy to store real
+#   copies instead.
+#
+# See docs/CONFIGURATION.MD for every option.
+
+immich:
+  base_url: ${IMMICH_BASE_URL:http://immich-server:2283/api}
+  api_key: ${IMMICH_API_KEY:}
+  access_token: ${IMMICH_ACCESS_TOKEN:}
+  request_timeout_seconds: 60
+
+# Shared defaults. Every entry under "users" is merged on top of these.
+selection:
+  mode: owned_or_shared
+  user_id: 00000000-0000-0000-0000-000000000001
+  start_date: ${IMMICH_SELECTION_START_DATE:}
+  include_album_ids: []
+  exclude_album_ids: []
+
+poll:
+  interval_seconds: null
+  cron: "0 12,16 * * *"
+
+paths:
+  target_root: /target
+  state_db_path: /data/importer.db
+
+templates:
+  folder: "{{ album_date.strftime('%Y') }}/{{ album_date.strftime('%m-%d') }} {{ album_display_title }}"
+  filename: "{{ asset_date.strftime('%Y%m%d_%H%M%S') }}{{ collision_suffix }}{{ ext }}"
+
+behavior:
+  collision_policy: append
+  freeze_album_directory: true
+  preserve_file_timestamps: true
+  deduplication_mode: album
+  dry_run: false
+
+users:
+  # Album export with the shared defaults above.
+  - name: default
+    paths:
+      target_root: /target
+
+  # Alice: full library backup, using the top-level IMMICH_API_KEY.
+  - name: alice
+    selection:
+      source: library
+      album_folders:
+        enabled: true
+        include_shared: true
+        layout: all_albums
+        link_fallback: none
+        fallback: No Album
+      user_id: 00000000-0000-0000-0000-000000000001
+      start_date: null
+    paths:
+      target_root: /alice-pictures
+      state_db_path: /data/alice-library.db
+    templates:
+      asset_folder: "{% if album_folder|lower in ['camera', 'dcim', 'download', 'downloads', 'no album', 'recent'] %}{{ album_folder }}/{{ asset_date.strftime('%Y') }}{% else %}Albums/{{ album_folder }}{% endif %}"
+      filename: "{{ original_stem }}{{ collision_suffix }}{{ ext }}"
+    behavior:
+      ignored_album_patterns: []
+      deduplication_mode: global
+
+  # Bob: same layout, with his own API key.
+  - name: bob
+    immich:
+      api_key: ${IMMICH_BOB_API_KEY:}
+      access_token: null
+    selection:
+      source: library
+      album_folders:
+        enabled: true
+        include_shared: true
+        layout: all_albums
+        link_fallback: none
+        fallback: No Album
+      user_id: 00000000-0000-0000-0000-000000000002
+      start_date: null
+    paths:
+      target_root: /bob-pictures
+      state_db_path: /data/bob-library.db
+    templates:
+      asset_folder: "{% if album_folder|lower in ['camera', 'dcim', 'download', 'downloads', 'no album', 'recent'] %}{{ album_folder }}/{{ asset_date.strftime('%Y') }}{% else %}Albums/{{ album_folder }}{% endif %}"
+      filename: "{{ original_stem }}{{ collision_suffix }}{{ ext }}"
+    behavior:
+      ignored_album_patterns: []
+      deduplication_mode: global

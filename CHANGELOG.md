@@ -4,7 +4,10 @@ One line per change: `- YYYY-MM-DD: description`. Newest first.
 
 ## Unreleased
 
-- 2026-12-04: Add album folder support for library exports.
+## 0.6.0 (2026-12-04)
+
+- 2026-12-04: Add `migrate-layout` command to move existing library exports into a new layout without re-downloading.
+- 2026-12-04: Add album folders for library exports (`selection.album_folders`): sort files into `YEAR/<album>/` with a `No Album` fallback.
 
 ## 0.5.0 (2026-12-03)
 

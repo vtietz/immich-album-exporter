@@ -5,7 +5,7 @@ import logging
 import sys
 
 from .config import AppConfig, load_configs
-from .importer import build_importer, build_runner
+from .exporter import build_exporter, build_runner
 from .migration import migrate_layout
 
 
@@ -64,9 +64,9 @@ def _migrate_layout(configs: list[AppConfig], *, apply: bool, users: list[str]) 
     for config in configs:
         if users and config.name not in users:
             continue
-        importer, client, state = build_importer(config)
+        exporter, client, state = build_exporter(config)
         try:
-            succeeded = migrate_layout(importer, state, apply=apply).succeeded and succeeded
+            succeeded = migrate_layout(exporter, state, apply=apply).succeeded and succeeded
         finally:
             state.close()
             client.close()

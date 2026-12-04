@@ -17,7 +17,7 @@ from PIL import Image
 
 import immich_album_exporter
 from immich_album_exporter.config import AppConfig, BehaviorConfig, ImmichConfig, PathsConfig, PollConfig, SelectionConfig, TemplateConfig
-from immich_album_exporter.importer import build_importer
+from immich_album_exporter.exporter import build_exporter
 
 
 IMMICH_URL = os.environ["IMMICH_URL"].rstrip("/")
@@ -233,9 +233,9 @@ def run_sync(
         templates=TemplateConfig(),
         behavior=BehaviorConfig(collision_policy="append", freeze_album_directory=True),
     )
-    importer, client, state = build_importer(config)
+    exporter, client, state = build_exporter(config)
     try:
-        summary = importer.run_once()
+        summary = exporter.run_once()
         print(
             f"sync summary albums={summary.albums_seen} imported={summary.assets_imported} skipped={summary.assets_skipped} "
             f"conflicted={summary.assets_conflicted} failed_albums={summary.albums_failed}"
@@ -263,7 +263,7 @@ def server_version() -> str:
     return f"{payload['major']}.{payload['minor']}.{payload['patch']}"
 
 
-def run_large_album_and_permission_scenarios(importer_login: dict[str, Any], importer_user_id: str) -> None:
+def run_large_album_and_permission_scenarios(exporter_login: dict[str, Any], exporter_user_id: str) -> None:
     owner_token = login("owner@example.com", "OwnerPass123!")["accessToken"]
     owner_client = SessionClient(IMMICH_URL, owner_token)
     try:
@@ -280,21 +280,21 @@ def run_large_album_and_permission_scenarios(importer_login: dict[str, Any], imp
             add_assets_to_album(owner_client, album["id"], asset_ids[start : start + 500])
         owner_client.put(
             f"/albums/{album['id']}/users",
-            json={"albumUsers": [{"userId": importer_user_id, "role": "viewer"}]},
+            json={"albumUsers": [{"userId": exporter_user_id, "role": "viewer"}]},
         )
     finally:
         owner_client.close()
 
-    importer_session = SessionClient(IMMICH_URL, importer_login["accessToken"])
+    exporter_session = SessionClient(IMMICH_URL, exporter_login["accessToken"])
     try:
-        album_info = importer_session.get(f"/albums/{album['id']}").json()
+        album_info = exporter_session.get(f"/albums/{album['id']}").json()
         legacy_embedded = "assets" in album_info
         print(f"album response embeds assets: {legacy_embedded}; assetCount={album_info.get('assetCount')}")
         assert album_info.get("assetCount") == LARGE_ALBUM_SIZE, album_info.get("assetCount")
-        minimal_key = create_api_key(importer_session, "exporter-minimal", MINIMAL_PERMISSIONS)
-        no_asset_read_key = create_api_key(importer_session, "exporter-no-asset-read", ["album.read", "asset.download"])
+        minimal_key = create_api_key(exporter_session, "exporter-minimal", MINIMAL_PERMISSIONS)
+        no_asset_read_key = create_api_key(exporter_session, "exporter-no-asset-read", ["album.read", "asset.download"])
     finally:
-        importer_session.close()
+        exporter_session.close()
 
     large_target = TARGET_ROOT.parent / "e2e-large-target"
     large_state = STATE_ROOT.parent / "e2e-large-state"
@@ -326,7 +326,7 @@ def run_large_album_and_permission_scenarios(importer_login: dict[str, Any], imp
     assert second["assets_imported"] == 0 and second["assets_skipped"] == LARGE_ALBUM_SIZE, second
     assert len([p for p in large_target.rglob("*") if p.is_file()]) == LARGE_ALBUM_SIZE
 
-    # The importer owns no albums: owned mode must not pick up albums shared with it.
+    # The exporter owns no albums: owned mode must not pick up albums shared with it.
     owned_target = TARGET_ROOT.parent / "e2e-owned-target"
     owned_state = STATE_ROOT.parent / "e2e-owned-state"
     shutil.rmtree(owned_target, ignore_errors=True)
@@ -351,12 +351,12 @@ def main() -> int:
     admin = SessionClient(IMMICH_URL, admin_token)
     try:
         owner = create_user(admin, "owner@example.com", "OwnerPass123!", "Owner")
-        importer_user = create_user(admin, "importer@example.com", "ImporterPass123!", "Importer")
+        exporter_user = create_user(admin, "exporter@example.com", "ExporterPass123!", "Exporter")
     finally:
         admin.close()
 
     owner_login = login("owner@example.com", "OwnerPass123!")
-    importer_login = login("importer@example.com", "ImporterPass123!")
+    exporter_login = login("exporter@example.com", "ExporterPass123!")
     owner_client = SessionClient(IMMICH_URL, owner_login["accessToken"])
     try:
         album = owner_client.post(
@@ -371,14 +371,14 @@ def main() -> int:
         add_assets_to_album(owner_client, album["id"], [asset_1, video_1])
         owner_client.put(
             f"/albums/{album['id']}/users",
-            json={"albumUsers": [{"userId": importer_user['id'], "role": "editor"}]},
+            json={"albumUsers": [{"userId": exporter_user['id'], "role": "editor"}]},
         )
     finally:
         owner_client.close()
 
-    first_sync = run_sync(importer_login["accessToken"])
+    first_sync = run_sync(exporter_login["accessToken"])
 
-    importer_client = SessionClient(IMMICH_URL, importer_login["accessToken"])
+    exporter_client = SessionClient(IMMICH_URL, exporter_login["accessToken"])
     try:
         expected_dir = TARGET_ROOT / str(first_taken_at.year) / "2026-01-24 Winter Trip"
         expected_first_file = expected_dir / first_taken_at.strftime("%Y%m%d_%H%M%S.jpg")
@@ -386,7 +386,7 @@ def main() -> int:
         assert expected_first_file.exists(), f"Expected initial import at {expected_first_file}; summary={first_sync}; existing={list(TARGET_ROOT.rglob('*'))}"
         assert expected_first_video.exists(), f"Expected initial video export at {expected_first_video}; summary={first_sync}; existing={list(TARGET_ROOT.rglob('*'))}"
 
-        importer_client.patch(f"/albums/{album['id']}", json={"albumName": "Renamed Album"})
+        exporter_client.patch(f"/albums/{album['id']}", json={"albumName": "Renamed Album"})
         second_taken_at = datetime(2026, 1, 24, 9, 16, 4, tzinfo=UTC)
         owner_token = login("owner@example.com", "OwnerPass123!")["accessToken"]
         owner_client = SessionClient(IMMICH_URL, owner_token)
@@ -396,9 +396,9 @@ def main() -> int:
         finally:
             owner_client.close()
     finally:
-        importer_client.close()
+        exporter_client.close()
 
-    second_sync = run_sync(importer_login["accessToken"])
+    second_sync = run_sync(exporter_login["accessToken"])
 
     frozen_dir = TARGET_ROOT / str(first_taken_at.year) / "2026-01-24 Winter Trip"
     second_expected = frozen_dir / second_taken_at.strftime("%Y%m%d_%H%M%S.mp4")
@@ -407,7 +407,7 @@ def main() -> int:
     assert first_sync["assets_imported"] == 2, first_sync
     assert second_sync["assets_imported"] == 1 and second_sync["assets_skipped"] == 2, second_sync
 
-    run_large_album_and_permission_scenarios(importer_login, importer_user["id"])
+    run_large_album_and_permission_scenarios(exporter_login, exporter_user["id"])
 
     print("E2E test passed")
     return 0

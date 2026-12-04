@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 
 from immich_album_exporter.config import AppConfig, BehaviorConfig, ImmichConfig, PathsConfig, PollConfig, SelectionConfig, TemplateConfig
-from immich_album_exporter.importer import AlbumImporter, SyncRunner
+from immich_album_exporter.exporter import AlbumExporter, SyncRunner
 from immich_album_exporter.state import StateStore
 from immich_album_exporter.template import TemplateRenderer
 
@@ -67,9 +67,9 @@ def build_config(
 def test_poll_delay_seconds_uses_fixed_interval(tmp_path: Path) -> None:
     client = FakeImmichClient(albums=[], album_details={}, downloads={})
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    assert importer._poll_delay_seconds() == 60.0
+    assert exporter._poll_delay_seconds() == 60.0
 
     state.close()
 
@@ -80,15 +80,15 @@ def test_poll_delay_seconds_uses_cron_expression(tmp_path: Path) -> None:
 
     client = FakeImmichClient(albums=[], album_details={}, downloads={})
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
     now = datetime(2026, 5, 9, 10, 3, 15, tzinfo=UTC)
-    assert importer._poll_delay_seconds(now=now) == 405.0
+    assert exporter._poll_delay_seconds(now=now) == 405.0
 
     state.close()
 
 
-def test_importer_freezes_album_directory_after_rename(tmp_path: Path) -> None:
+def test_exporter_freezes_album_directory_after_rename(tmp_path: Path) -> None:
     first_album = {
         "id": "album-1",
         "albumName": "2026-01-24 Winter Trip",
@@ -115,12 +115,12 @@ def test_importer_freezes_album_directory_after_rename(tmp_path: Path) -> None:
         downloads={"asset-1": b"first", "asset-2": b"second"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    importer.run_once()
+    exporter.run_once()
 
     client._album_details["album-1"] = renamed_album
-    importer.run_once()
+    exporter.run_once()
 
     expected_root = tmp_path / "target" / "2026" / "2026-01-24 Winter Trip"
     assert (expected_root / "20260124_091504.jpg").exists()
@@ -129,7 +129,7 @@ def test_importer_freezes_album_directory_after_rename(tmp_path: Path) -> None:
     state.close()
 
 
-def test_importer_appends_on_filename_collision(tmp_path: Path) -> None:
+def test_exporter_appends_on_filename_collision(tmp_path: Path) -> None:
     album = {
         "id": "album-1",
         "albumName": "Collision Test",
@@ -147,9 +147,9 @@ def test_importer_appends_on_filename_collision(tmp_path: Path) -> None:
         downloads={"asset-1": b"one", "asset-2": b"two"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path, collision_policy="append"), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path, collision_policy="append"), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    importer.run_once()
+    exporter.run_once()
 
     target_dir = tmp_path / "target" / "2026" / "2026-01-24 Collision Test"
     assert (target_dir / "20260124_091504.jpg").exists()
@@ -158,7 +158,7 @@ def test_importer_appends_on_filename_collision(tmp_path: Path) -> None:
     state.close()
 
 
-def test_importer_second_run_skips_existing_asset_without_duplicate_file(tmp_path: Path) -> None:
+def test_exporter_second_run_skips_existing_asset_without_duplicate_file(tmp_path: Path) -> None:
     album = {
         "id": "album-1",
         "albumName": "Idempotent Import",
@@ -175,10 +175,10 @@ def test_importer_second_run_skips_existing_asset_without_duplicate_file(tmp_pat
         downloads={"asset-1": b"video-content"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path, collision_policy="append"), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path, collision_policy="append"), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    importer.run_once()
-    importer.run_once()
+    exporter.run_once()
+    exporter.run_once()
 
     target_dir = tmp_path / "target" / "2026" / "2026-04-02 Idempotent Import"
     assert (target_dir / "20260402_220546.mp4").exists()
@@ -187,7 +187,7 @@ def test_importer_second_run_skips_existing_asset_without_duplicate_file(tmp_pat
     state.close()
 
 
-def test_importer_deduplicates_same_asset_across_albums(tmp_path: Path) -> None:
+def test_exporter_deduplicates_same_asset_across_albums(tmp_path: Path) -> None:
     album_one = {
         "id": "album-1",
         "albumName": "2026-04-02 Ostern",
@@ -213,9 +213,9 @@ def test_importer_deduplicates_same_asset_across_albums(tmp_path: Path) -> None:
         downloads={"asset-1": b"video-content"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path, collision_policy="append"), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path, collision_policy="append"), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     target_dir = tmp_path / "target" / "2026" / "2026-04-02 Ostern"
     assert (target_dir / "20260402_220546.mp4").exists()
@@ -230,7 +230,7 @@ def test_importer_deduplicates_same_asset_across_albums(tmp_path: Path) -> None:
     state.close()
 
 
-def test_importer_album_mode_allows_same_asset_id_in_different_albums(tmp_path: Path) -> None:
+def test_exporter_album_mode_allows_same_asset_id_in_different_albums(tmp_path: Path) -> None:
     album_one = {
         "id": "album-1",
         "albumName": "2026-04-02 Ostern A",
@@ -256,14 +256,14 @@ def test_importer_album_mode_allows_same_asset_id_in_different_albums(tmp_path: 
         downloads={"asset-1": b"video-content"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(
+    exporter = AlbumExporter(
         build_config(tmp_path, collision_policy="append", deduplication_mode="album"),
         client,
         state,
         TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename),
     )
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     assert (tmp_path / "target" / "2026" / "2026-04-02 Ostern A" / "20260402_220546.mp4").exists()
     assert (tmp_path / "target" / "2026" / "2026-04-02 Ostern B" / "20260402_220546.mp4").exists()
@@ -273,7 +273,7 @@ def test_importer_album_mode_allows_same_asset_id_in_different_albums(tmp_path: 
     state.close()
 
 
-def test_importer_none_mode_reimports_same_asset_on_second_run(tmp_path: Path) -> None:
+def test_exporter_none_mode_reimports_same_asset_on_second_run(tmp_path: Path) -> None:
     album = {
         "id": "album-1",
         "albumName": "No Dedupe",
@@ -290,15 +290,15 @@ def test_importer_none_mode_reimports_same_asset_on_second_run(tmp_path: Path) -
         downloads={"asset-1": b"video-content"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(
+    exporter = AlbumExporter(
         build_config(tmp_path, collision_policy="append", deduplication_mode="none"),
         client,
         state,
         TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename),
     )
 
-    importer.run_once()
-    importer.run_once()
+    exporter.run_once()
+    exporter.run_once()
 
     target_dir = tmp_path / "target" / "2026" / "2026-04-02 No Dedupe"
     assert (target_dir / "20260402_220546.mp4").exists()
@@ -307,7 +307,7 @@ def test_importer_none_mode_reimports_same_asset_on_second_run(tmp_path: Path) -
     state.close()
 
 
-def test_importer_skips_albums_created_before_selection_start_date(tmp_path: Path) -> None:
+def test_exporter_skips_albums_created_before_selection_start_date(tmp_path: Path) -> None:
     old_album = {
         "id": "album-1",
         "albumName": "Old Album",
@@ -337,9 +337,9 @@ def test_importer_skips_albums_created_before_selection_start_date(tmp_path: Pat
     state = StateStore(tmp_path / "state.db")
     config = build_config(tmp_path)
     config.selection.start_date = datetime(2026, 1, 1, tzinfo=UTC)
-    importer = AlbumImporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     assert summary.albums_seen == 1
     assert summary.assets_imported == 1
@@ -349,7 +349,7 @@ def test_importer_skips_albums_created_before_selection_start_date(tmp_path: Pat
     state.close()
 
 
-def test_importer_skips_asset_on_download_http_error(tmp_path: Path) -> None:
+def test_exporter_skips_asset_on_download_http_error(tmp_path: Path) -> None:
     album = {
         "id": "album-1",
         "albumName": "Flaky Download",
@@ -367,9 +367,9 @@ def test_importer_skips_asset_on_download_http_error(tmp_path: Path) -> None:
         failed_downloads={"asset-fail"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     assert summary.assets_imported == 0
     assert (summary.assets_skipped, summary.assets_failed) == (0, 1)
@@ -384,7 +384,7 @@ def test_importer_skips_asset_on_download_http_error(tmp_path: Path) -> None:
     state.close()
 
 
-def test_importer_skips_deleted_asset_without_download(tmp_path: Path) -> None:
+def test_exporter_skips_deleted_asset_without_download(tmp_path: Path) -> None:
     album = {
         "id": "album-1",
         "albumName": "Deleted Asset",
@@ -406,9 +406,9 @@ def test_importer_skips_deleted_asset_without_download(tmp_path: Path) -> None:
         downloads={},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     assert summary.assets_imported == 0
     assert summary.assets_skipped == 1
@@ -420,7 +420,7 @@ def test_importer_skips_deleted_asset_without_download(tmp_path: Path) -> None:
     state.close()
 
 
-def test_importer_ignores_albums_matching_default_hash_pattern(tmp_path: Path) -> None:
+def test_exporter_ignores_albums_matching_default_hash_pattern(tmp_path: Path) -> None:
     ignored_album = {
         "id": "album-1",
         "albumName": "#Private",
@@ -446,9 +446,9 @@ def test_importer_ignores_albums_matching_default_hash_pattern(tmp_path: Path) -
         downloads={"asset-1": b"ignored", "asset-2": b"visible"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    exporter = AlbumExporter(build_config(tmp_path), client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     assert summary.albums_seen == 1
     assert summary.assets_imported == 1
@@ -458,7 +458,7 @@ def test_importer_ignores_albums_matching_default_hash_pattern(tmp_path: Path) -
     state.close()
 
 
-def test_importer_processes_hash_album_when_ignored_patterns_empty(tmp_path: Path) -> None:
+def test_exporter_processes_hash_album_when_ignored_patterns_empty(tmp_path: Path) -> None:
     album = {
         "id": "album-1",
         "albumName": "#Private",
@@ -475,14 +475,14 @@ def test_importer_processes_hash_album_when_ignored_patterns_empty(tmp_path: Pat
         downloads={"asset-1": b"included"},
     )
     state = StateStore(tmp_path / "state.db")
-    importer = AlbumImporter(
+    exporter = AlbumExporter(
         build_config(tmp_path, ignored_album_patterns=[]),
         client,
         state,
         TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename),
     )
 
-    summary = importer.run_once()
+    summary = exporter.run_once()
 
     assert summary.albums_seen == 1
     assert summary.assets_imported == 1
@@ -491,13 +491,13 @@ def test_importer_processes_hash_album_when_ignored_patterns_empty(tmp_path: Pat
     state.close()
 
 
-def _named_importer(tmp_path: Path, name: str, client: FakeImmichClient) -> tuple[AlbumImporter, StateStore]:
+def _named_exporter(tmp_path: Path, name: str, client: FakeImmichClient) -> tuple[AlbumExporter, StateStore]:
     config = build_config(tmp_path)
     config.name = name
     config.paths = PathsConfig(target_root=tmp_path / "target" / name, state_db_path=tmp_path / "state.db")
     state = StateStore(config.paths.state_db_path, profile=name)
-    importer = AlbumImporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
-    return importer, state
+    exporter = AlbumExporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename))
+    return exporter, state
 
 
 def test_runner_exports_shared_album_completely_for_each_user(tmp_path: Path) -> None:
@@ -508,8 +508,8 @@ def test_runner_exports_shared_album_completely_for_each_user(tmp_path: Path) ->
         "assets": [{"id": "asset-1", "originalFileName": "a.jpg", "fileCreatedAt": "2026-01-24T09:15:04Z"}],
     }
     client = FakeImmichClient(albums=[album], album_details={"album-1": album}, downloads={"asset-1": b"x"})
-    alice, alice_state = _named_importer(tmp_path, "alice", client)
-    bob, bob_state = _named_importer(tmp_path, "bob", client)
+    alice, alice_state = _named_exporter(tmp_path, "alice", client)
+    bob, bob_state = _named_exporter(tmp_path, "bob", client)
 
     runner = SyncRunner([alice, bob], PollConfig(interval_seconds=60), [alice_state, bob_state])
 
@@ -540,8 +540,8 @@ def test_runner_isolates_failing_user(tmp_path: Path) -> None:
         "assets": [{"id": "asset-1", "originalFileName": "a.jpg", "fileCreatedAt": "2026-01-24T09:15:04Z"}],
     }
     good_client = FakeImmichClient(albums=[album], album_details={"album-1": album}, downloads={"asset-1": b"x"})
-    broken, broken_state = _named_importer(tmp_path, "broken", _ExplodingClient([], {}, {}))
-    good, good_state = _named_importer(tmp_path, "good", good_client)
+    broken, broken_state = _named_exporter(tmp_path, "broken", _ExplodingClient([], {}, {}))
+    good, good_state = _named_exporter(tmp_path, "good", good_client)
 
     runner = SyncRunner([broken, good], PollConfig(interval_seconds=60), [broken_state, good_state])
 

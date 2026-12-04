@@ -14,7 +14,7 @@ from fake_immich_server import FakeAlbum, FakeAsset, FakeImmichServer
 from immich_album_exporter import __main__ as cli
 from immich_album_exporter.config import AppConfig, BehaviorConfig, ImmichConfig, PathsConfig, PollConfig, SelectionConfig, TemplateConfig
 from immich_album_exporter.immich_client import ImmichClient
-from immich_album_exporter.importer import LIBRARY_SCOPE_ID, AlbumImporter, SyncSummary
+from immich_album_exporter.exporter import LIBRARY_SCOPE_ID, AlbumExporter, SyncSummary
 from immich_album_exporter.state import StateStore
 from immich_album_exporter.template import TemplateRenderer
 
@@ -46,7 +46,7 @@ def run(tmp_path: Path, server: FakeImmichServer, app_config: AppConfig | None =
         app_config.templates.folder, app_config.templates.filename, asset_folder_template=app_config.templates.asset_folder
     )
     try:
-        return AlbumImporter(app_config, client, state, renderer).run_once()
+        return AlbumExporter(app_config, client, state, renderer).run_once()
     finally:
         state.close()
         client.close()

@@ -92,7 +92,7 @@ def poll_delay_seconds(poll: PollConfig, now: datetime | None = None) -> float:
     return float(poll.interval_seconds)
 
 
-class AlbumImporter:
+class AlbumExporter:
     def __init__(self, config: AppConfig, client: ImmichClient, state: StateStore, renderer: TemplateRenderer) -> None:
         self._config = config
         self._client = client
@@ -585,7 +585,7 @@ def _describe_error(error: Exception, permissions: str = ALBUM_PERMISSIONS) -> s
     return str(error) or error.__class__.__name__
 
 
-def build_importer(config: AppConfig) -> tuple[AlbumImporter, ImmichClient, StateStore]:
+def build_exporter(config: AppConfig) -> tuple[AlbumExporter, ImmichClient, StateStore]:
     client = ImmichClient(
         config.immich.base_url,
         api_key=config.immich.api_key,
@@ -598,29 +598,29 @@ def build_importer(config: AppConfig) -> tuple[AlbumImporter, ImmichClient, Stat
         config.templates.filename,
         asset_folder_template=config.templates.asset_folder,
     )
-    importer = AlbumImporter(config, client, state, renderer)
-    return importer, client, state
+    exporter = AlbumExporter(config, client, state, renderer)
+    return exporter, client, state
 
 
 class SyncRunner:
-    """Runs one importer per user, sequentially, on a shared schedule.
+    """Runs one exporter per user, sequentially, on a shared schedule.
 
     A failure for one user is logged and reported, but never stops the others.
     """
 
-    def __init__(self, importers: list[AlbumImporter], poll: PollConfig, resources: list[Any] | None = None) -> None:
-        self._importers = importers
+    def __init__(self, exporters: list[AlbumExporter], poll: PollConfig, resources: list[Any] | None = None) -> None:
+        self._exporters = exporters
         self._poll = poll
         self._resources = resources or []
 
     def run_once(self) -> bool:
         succeeded = True
-        for importer in self._importers:
+        for exporter in self._exporters:
             try:
-                summary = importer.run_once()
+                summary = exporter.run_once()
             except Exception as error:  # noqa: BLE001 - isolate users from each other
                 succeeded = False
-                label = f"user {importer.name!r}" if importer.name else "sync"
+                label = f"user {exporter.name!r}" if exporter.name else "sync"
                 logger.exception("Sync failed for %s: %s", label, _describe_error(error))
                 continue
             succeeded = succeeded and summary.succeeded
@@ -642,16 +642,16 @@ def build_runner(configs: list[AppConfig]) -> SyncRunner:
     if not configs:
         raise ValueError("At least one configuration is required")
 
-    importers: list[AlbumImporter] = []
+    exporters: list[AlbumExporter] = []
     resources: list[Any] = []
     try:
         for config in configs:
-            importer, client, state = build_importer(config)
-            importers.append(importer)
+            exporter, client, state = build_exporter(config)
+            exporters.append(exporter)
             resources.extend([state, client])
     except Exception:
         for resource in resources:
             resource.close()
         raise
 
-    return SyncRunner(importers, configs[0].poll, resources)
+    return SyncRunner(exporters, configs[0].poll, resources)

@@ -124,9 +124,9 @@ case "${1:-}" in
 Usage: ./run.sh <command>
 
 Commands:
-  up         Build and start the importer worker
-  down       Stop the importer stack
-  logs       Follow importer logs
+  up         Build and start the exporter worker
+  down       Stop the exporter stack
+  logs       Follow exporter logs
   sync       Run a one-off sync
   migrate-layout [--apply] [--user NAME]
              Preview (or apply) moving existing library exports into the current layout

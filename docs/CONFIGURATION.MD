@@ -522,7 +522,7 @@ Set the target file timestamps to the resolved asset timestamp.
 
 ### `behavior.deduplication_mode`
 
-Controls how aggressively the importer deduplicates by asset ID.
+Controls how aggressively the exporter deduplicates by asset ID.
 
 - Required: no
 - Type: `global`, `album`, or `none`

@@ -17,7 +17,7 @@ from immich_album_exporter import __main__ as cli, moves
 from immich_album_exporter.album_folders import EligibleAlbum, choose_album
 from immich_album_exporter.config import AlbumFoldersConfig, AppConfig
 from immich_album_exporter.immich_client import ImmichClient
-from immich_album_exporter.importer import LIBRARY_SCOPE_ID, AlbumImporter, SyncSummary
+from immich_album_exporter.exporter import LIBRARY_SCOPE_ID, AlbumExporter, SyncSummary
 from immich_album_exporter.migration import MigrationSummary, migrate_layout
 from immich_album_exporter.state import StateStore
 from immich_album_exporter.template import TemplateRenderer
@@ -32,28 +32,28 @@ def album_config(tmp_path: Path, *, priority: list[str] | None = None, include_s
     return config(tmp_path, asset_folder=ALBUM_LAYOUT, album_folders=folders, **kwargs)
 
 
-def build(tmp_path: Path, server: FakeImmichServer, app_config: AppConfig) -> tuple[AlbumImporter, StateStore, ImmichClient]:
+def build(tmp_path: Path, server: FakeImmichServer, app_config: AppConfig) -> tuple[AlbumExporter, StateStore, ImmichClient]:
     client = ImmichClient("http://immich/api", api_key="secret", transport=server.transport())
     state = StateStore(app_config.paths.state_db_path)
     renderer = TemplateRenderer(
         app_config.templates.folder, app_config.templates.filename, asset_folder_template=app_config.templates.asset_folder
     )
-    return AlbumImporter(app_config, client, state, renderer), state, client
+    return AlbumExporter(app_config, client, state, renderer), state, client
 
 
 def run(tmp_path: Path, server: FakeImmichServer, app_config: AppConfig) -> SyncSummary:
-    importer, state, client = build(tmp_path, server, app_config)
+    exporter, state, client = build(tmp_path, server, app_config)
     try:
-        return importer.run_once()
+        return exporter.run_once()
     finally:
         state.close()
         client.close()
 
 
 def migrate(tmp_path: Path, server: FakeImmichServer, app_config: AppConfig, *, apply: bool) -> MigrationSummary:
-    importer, state, client = build(tmp_path, server, app_config)
+    exporter, state, client = build(tmp_path, server, app_config)
     try:
-        return migrate_layout(importer, state, apply=apply)
+        return migrate_layout(exporter, state, apply=apply)
     finally:
         state.close()
         client.close()

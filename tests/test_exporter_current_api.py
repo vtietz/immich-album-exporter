@@ -1,4 +1,4 @@
-"""Importer tests against the real ImmichClient talking to an in-memory Immich API.
+"""Exporter tests against the real ImmichClient talking to an in-memory Immich API.
 
 Covers Immich v3 responses (no embedded assets, no ownerId) next to legacy ones.
 """
@@ -17,7 +17,7 @@ from fake_immich_server import FakeAlbum, FakeAsset, FakeImmichServer
 from immich_album_exporter import __main__ as cli
 from immich_album_exporter.config import AppConfig, BehaviorConfig, ImmichConfig, PathsConfig, PollConfig, SelectionConfig, TemplateConfig
 from immich_album_exporter.immich_client import ImmichClient
-from immich_album_exporter.importer import AlbumImporter, SyncRunner, SyncSummary
+from immich_album_exporter.exporter import AlbumExporter, SyncRunner, SyncSummary
 from immich_album_exporter.state import StateStore
 from immich_album_exporter.template import TemplateRenderer
 
@@ -54,7 +54,7 @@ def run(tmp_path: Path, server: FakeImmichServer, config: AppConfig | None = Non
     client = ImmichClient("http://immich/api", api_key="secret", transport=server.transport())
     state = StateStore(config.paths.state_db_path)
     try:
-        return AlbumImporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename)).run_once()
+        return AlbumExporter(config, client, state, TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename)).run_once()
     finally:
         state.close()
         client.close()
@@ -187,7 +187,7 @@ def test_asset_folder_template_error_skips_only_that_asset(tmp_path: Path) -> No
     state = StateStore(config.paths.state_db_path)
     renderer = TemplateRenderer(TEMPLATES.folder, TEMPLATES.filename, asset_folder_template=template)
     try:
-        summary = AlbumImporter(config, client, state, renderer).run_once()
+        summary = AlbumExporter(config, client, state, renderer).run_once()
     finally:
         state.close()
         client.close()
@@ -352,7 +352,7 @@ def test_existing_state_and_frozen_directory_are_reused_after_upgrade(tmp_path: 
 
 
 def _stub_runner(monkeypatch, summary: SyncSummary) -> None:
-    class StubImporter:
+    class StubExporter:
         name = None
 
         def run_once(self) -> SyncSummary:
@@ -360,7 +360,7 @@ def _stub_runner(monkeypatch, summary: SyncSummary) -> None:
 
     monkeypatch.setattr(cli, "load_configs", lambda path: [object()])
     monkeypatch.setattr(
-        cli, "build_runner", lambda configs: SyncRunner([StubImporter()], PollConfig(interval_seconds=60))
+        cli, "build_runner", lambda configs: SyncRunner([StubExporter()], PollConfig(interval_seconds=60))
     )
 
 

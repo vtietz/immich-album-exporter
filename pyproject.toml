@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "immich-album-exporter"
 dynamic = ["version"]
-description = "Dockerized importer that mirrors Immich albums into a templated local folder structure."
+description = "Dockerized exporter that mirrors Immich albums into a templated local folder structure."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

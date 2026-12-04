@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import CollisionPolicy
-from .importer import LIBRARY_SCOPE_ID, AlbumImporter
+from .exporter import LIBRARY_SCOPE_ID, AlbumExporter
 from .moves import finish_move, resume_pending_moves
 from .state import PendingMove, StateStore
 from .template import TemplateRenderError
@@ -36,9 +36,9 @@ class MigrationSummary:
         return not self.enumeration_failed and self.failed == 0
 
 
-def migrate_layout(importer: AlbumImporter, state: StateStore, *, apply: bool) -> MigrationSummary:
-    config = importer.config
-    log = importer.log
+def migrate_layout(exporter: AlbumExporter, state: StateStore, *, apply: bool) -> MigrationSummary:
+    config = exporter.config
+    log = exporter.log
     root = config.paths.target_root
     summary = MigrationSummary()
     verb = "Moved" if apply else "Would move"
@@ -49,10 +49,10 @@ def migrate_layout(importer: AlbumImporter, state: StateStore, *, apply: bool) -
         return summary
 
     # Enumerate first: if that fails, nothing is touched, not even unfinished moves.
-    snapshot = importer.enumerate_library()
+    snapshot = exporter.enumerate_library()
     if snapshot is None:
         summary.enumeration_failed = True
-        _log_summary(importer, summary, apply)
+        _log_summary(exporter, summary, apply)
         return summary
 
     if apply:
@@ -73,7 +73,7 @@ def migrate_layout(importer: AlbumImporter, state: StateStore, *, apply: bool) -
     if not apply:
         vacated.update(root / move.old_relpath for move in unfinished.values())
         reserved.update(root / move.new_relpath for move in unfinished.values())
-    for asset in importer.owned_assets(snapshot):
+    for asset in exporter.owned_assets(snapshot):
         asset_id = asset["id"]
         if asset_id in unfinished:
             continue
@@ -83,7 +83,7 @@ def migrate_layout(importer: AlbumImporter, state: StateStore, *, apply: bool) -
             continue
 
         try:
-            folder = importer.render_library_folder(asset, importer.album_folder(snapshot, asset_id))
+            folder = exporter.render_library_folder(asset, exporter.album_folder(snapshot, asset_id))
         except TemplateRenderError as error:
             log.warning("Cannot migrate asset %s because a template failed: %s", asset_id, error)
             summary.failed += 1
@@ -117,7 +117,7 @@ def migrate_layout(importer: AlbumImporter, state: StateStore, *, apply: bool) -
         log.info("%s asset %s: %s -> %s", verb, asset_id, current_relpath, new_relpath)
         summary.moved += 1
 
-    _log_summary(importer, summary, apply)
+    _log_summary(exporter, summary, apply)
     return summary
 
 
@@ -174,8 +174,8 @@ def _free_destination(
     return None
 
 
-def _log_summary(importer: AlbumImporter, summary: MigrationSummary, apply: bool) -> None:
-    log = importer.log.info if summary.succeeded else importer.log.error
+def _log_summary(exporter: AlbumExporter, summary: MigrationSummary, apply: bool) -> None:
+    log = exporter.log.info if summary.succeeded else exporter.log.error
     log(
         "Layout migration %s: %s=%s in_place=%s collisions=%s left_in_place=%s not_exported=%s %s=%s failed=%s%s",
         "applied" if apply else "preview (nothing changed; rerun with --apply)",

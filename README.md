@@ -94,7 +94,7 @@ behavior:
 Notes:
 
 - Use either `api_key` or `access_token`.
-- `user_id` is optional. If omitted, the importer works with whatever the authenticated account can see.
+- `user_id` is optional. If omitted, the exporter works with whatever the authenticated account can see.
 - `start_date` is optional. If set, only albums with `createdAt` on or after that timestamp are exported. Use `YYYY-MM-DD` or a full ISO timestamp like `2026-01-01T00:00:00Z`.
 - Polling supports either fixed seconds (`poll.interval_seconds`) or cron syntax (`poll.cron`). Configure exactly one.
 - Folder and filename templates use Jinja2.

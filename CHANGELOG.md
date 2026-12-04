@@ -4,6 +4,8 @@ One line per change: `- YYYY-MM-DD: description`. Newest first.
 
 ## Unreleased
 
+## 0.7.0 (2026-12-04)
+
 - 2026-12-04: Downloads never replace a file or dangling symlink that appears at the destination, also not in a race.
 - 2026-12-04: Add `selection.album_folders.layout: all_albums` to hard-link each library asset into every eligible album folder, downloading it only once.
 

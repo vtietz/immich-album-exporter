@@ -15,6 +15,7 @@ import errno
 import logging
 import os
 from pathlib import Path
+import shutil
 import sys
 
 from .state import PendingMove, StateStore
@@ -30,6 +31,29 @@ _RENAME_NOREPLACE = 1
 
 class NoReplaceMoveUnsupported(OSError):
     """The filesystem supports neither hard links nor an atomic no-replace rename."""
+
+
+class HardLinkUnsupported(OSError):
+    """The filesystem cannot create a hard link between these two paths."""
+
+
+def link_without_overwrite(source: Path, destination: Path) -> None:
+    """Create `destination` as a hard link to `source`; never replace anything there.
+
+    Raises `FileExistsError` when the destination is taken (in any form, including a
+    dangling symlink) and `HardLinkUnsupported` when the filesystem cannot link the
+    two paths (no hard link support, or different filesystems). Nothing is changed
+    in either case.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(source, destination, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        if error.errno in _NO_HARDLINK_ERRNOS or error.errno == errno.EXDEV:
+            raise HardLinkUnsupported(error.errno, error.strerror, str(destination)) from error
+        raise
 
 
 @dataclass(slots=True)
@@ -59,6 +83,30 @@ def move_without_overwrite(source: Path, destination: Path) -> None:
         _rename_noreplace(source, destination)
         return
     os.unlink(source)
+
+
+def place_without_overwrite(temporary: Path, destination: Path) -> None:
+    """Put a finished temporary file at `destination`; never replace anything there.
+
+    Moves it atomically (`move_without_overwrite`). On filesystems that support
+    neither hard links nor `renameat2`, the content is copied into a destination
+    created with O_EXCL instead, which also never replaces an existing name. Raises
+    `FileExistsError` when the destination is taken.
+    """
+    try:
+        move_without_overwrite(temporary, destination)
+        return
+    except NoReplaceMoveUnsupported:
+        pass
+    with open(temporary, "rb") as source, open(destination, "xb") as target:
+        try:
+            shutil.copyfileobj(source, target)
+        except BaseException:
+            target.close()
+            os.unlink(destination)
+            raise
+    shutil.copystat(temporary, destination)
+    os.unlink(temporary)
 
 
 def _rename_noreplace(source: Path, destination: Path) -> None:

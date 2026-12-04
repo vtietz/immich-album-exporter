@@ -414,6 +414,21 @@ def test_album_folders_default_to_year_and_album_folder(tmp_path: Path) -> None:
         ("\nselection:\n  album_folders: { enabled: true }\n", "requires selection.source: library"),
         ("\nselection:\n  source: library\n  album_folders: { enabled: true, fallback: ' . ' }\n", "fallback"),
         ("\nselection:\n  source: library\n  album_folders: { enabled: true, order: [] }\n", "Invalid keys"),
+        ("\nselection:\n  source: library\n  album_folders: { enabled: true, layout: every }\n", "Invalid selection.album_folders.layout"),
+        (
+            "\nselection:\n  source: library\n  album_folders: { layout: all_albums }\n" + LIBRARY_TEMPLATES,
+            "all_albums requires selection.album_folders.enabled",
+        ),
+        (
+            "\nselection:\n  source: library\n  album_folders: { enabled: true, link_fallback: copy }\n",
+            "link_fallback requires selection.album_folders.layout: all_albums",
+        ),
+        (
+            "\nselection:\n  source: library\n  album_folders: { enabled: true, layout: all_albums }\n"
+            "behavior:\n  collision_policy: overwrite\n",
+            "collision_policy must be append or skip",
+        ),
+        ("\nselection:\n  album_folders: { layout: all_albums }\n", "requires selection.source: library"),
     ],
 )
 def test_album_folders_reject_inconsistent_settings(tmp_path: Path, extra: str, message: str) -> None:
@@ -421,3 +436,16 @@ def test_album_folders_reject_inconsistent_settings(tmp_path: Path, extra: str, 
 
     with pytest.raises(ValueError, match=message):
         load_config(config_path)
+
+
+def test_album_folders_all_albums_layout(tmp_path: Path) -> None:
+    config_path = _write_config(
+        tmp_path,
+        _minimal_immich_block()
+        + "\nselection:\n  source: library\n  album_folders:\n    enabled: true\n    layout: all_albums\n"
+        "    link_fallback: copy\n",
+    )
+
+    folders = load_config(config_path).selection.album_folders
+
+    assert (folders.layout, folders.link_fallback) == ("all_albums", "copy")

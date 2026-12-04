@@ -56,15 +56,21 @@ def lookup_album_memberships(
     return memberships
 
 
-def choose_album(albums: list[EligibleAlbum], priority: list[str]) -> EligibleAlbum:
-    """Pick one album deterministically: priority list first, then name, then ID."""
+def ordered_albums(albums: list[EligibleAlbum], priority: list[str]) -> list[EligibleAlbum]:
+    """Sort albums deterministically: priority list first, then name, then ID. Duplicates are dropped."""
     ranks = {name.strip().casefold(): index for index, name in reversed(list(enumerate(priority)))}
 
     def key(album: EligibleAlbum) -> tuple[int, str, str]:
         folded = album.name.strip().casefold()
         return (ranks.get(folded, len(priority)), folded, album.id)
 
-    return min(albums, key=key)
+    unique = {album.id: album for album in albums}
+    return sorted(unique.values(), key=key)
+
+
+def choose_album(albums: list[EligibleAlbum], priority: list[str]) -> EligibleAlbum:
+    """Pick one album deterministically: priority list first, then name, then ID."""
+    return ordered_albums(albums, priority)[0]
 
 
 def album_folder_for(

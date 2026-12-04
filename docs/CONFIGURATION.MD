@@ -288,6 +288,8 @@ templates:
 | `include_shared` | `false` | Also use albums that other users own and share with this account. By default only the account's own albums count. Either way, only assets the account owns are exported. |
 | `priority` | `[]` | Album names, matched case-insensitively, that win when an asset is in several eligible albums. Earlier entries win. |
 | `fallback` | `No Album` | Folder for assets that are in no eligible album. |
+| `layout` | `single` | `single`: each asset gets one folder, chosen by `priority`. `all_albums`: each asset gets an entry in every eligible album folder (see [Every album: `layout: all_albums`](#every-album-layout-all_albums)). |
+| `link_fallback` | `none` | `all_albums` only. `copy` stores a separate copy when the filesystem cannot create a hard link. With `none`, the missing entry is reported and not created. |
 
 `templates.asset_folder` must use `album_folder`, and `album_folder` may only be used with `album_folders.enabled: true`. The first folder is the capture year (`asset_date`), the same date that `templates.filename` uses.
 
@@ -303,6 +305,39 @@ The API key additionally needs `album.read`: `user.read`, `album.read`, `asset.r
 If any eligible album cannot be read completely (HTTP or network error, missing permission, inconsistent count), nothing is exported in that run, because any asset could belong to the failed album. The run summary shows `failed_enumeration=1`, `sync-once` exits with status `1`, and the next run tries again. An asset is put into `fallback` only after every eligible album was read successfully.
 
 Once a file is exported, it stays at its recorded path. If an asset is added to another album later, or the priority list changes, the existing file does not move by itself. [`migrate-layout`](#moving-existing-exports-migrate-layout) moves it.
+
+### Every album: `layout: all_albums`
+
+With `layout: all_albums`, an asset in several albums appears in each of their folders. It is downloaded once; every further entry is a hard link to the same file, so it takes no extra disk space.
+
+```text
+2026/
+  Camera/IMG_0001.jpg      # downloaded
+  Holiday/IMG_0001.jpg     # hard link to the same file
+  No Album/IMG_0002.jpg    # in no eligible album
+```
+
+```yaml
+selection:
+  source: library
+  album_folders:
+    enabled: true
+    layout: all_albums
+    link_fallback: none   # or: copy
+```
+
+- Every eligible album gets an entry. Assets in no eligible album get one entry in `fallback`. `priority` only decides which album folder receives the download; the others are linked to it.
+- Albums whose names give the same folder share one file.
+- Existing files are reused. If the asset already has an exported file in the target folder, for example from the `single` layout, that file becomes the entry. Otherwise a link is created from any existing copy, and the asset is downloaded only if no copy exists. Switching an existing profile from `single` to `all_albums` therefore downloads nothing again.
+- A link never overwrites anything. If the name is taken, `collision_policy: append` adds a suffix (`IMG_0001_01.jpg`) and `skip` leaves the entry out. `collision_policy: overwrite` is not allowed with this layout.
+- Every path of an asset is tracked. If one goes missing, the next sync recreates it at the same path from a surviving copy. If all copies are gone, the asset is downloaded once more and linked again.
+- An interrupted sync leaves no duplicates. Each path is recorded before its file is created, and files are placed atomically, so the next sync takes over an entry that was created but not yet recorded.
+- Any existing copy can be the link source. If one copy is on another filesystem, the next one is tried before the entry counts as `failed_links`.
+- When album membership changes, existing paths are kept: an asset that leaves an album stays in that album's folder, and an asset that joins one is linked into the new folder. A renamed album keeps its existing entries at their old paths. New entries use the new name.
+- Hard links require all album folders to be on one filesystem, and a filesystem that supports hard links (some SMB and FAT mounts do not). If a link cannot be created, the entry is left out, a warning names the problem, and the run summary counts it as `failed_links`. The name is reserved, so a later run creates the entry once links work. With `link_fallback: copy`, a separate copy is stored instead, which takes extra disk space.
+- Each hard link is the same file, so editing one entry in place changes all of them. Deleting one entry deletes only that name.
+- The run summary adds `linked`, `copied` and `failed_links`.
+- `migrate-layout` skips profiles with this layout. Sync places files itself.
 
 ### Moving existing exports (`migrate-layout`)
 

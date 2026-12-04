@@ -48,6 +48,14 @@ def migrate_layout(exporter: AlbumExporter, state: StateStore, *, apply: bool) -
         summary.skipped_profile = True
         return summary
 
+    if config.selection.album_folders.enabled and config.selection.album_folders.layout == "all_albums":
+        log.info(
+            "Skipping layout migration: with album_folders.layout: all_albums, sync links existing files "
+            "into every album folder itself"
+        )
+        summary.skipped_profile = True
+        return summary
+
     # Enumerate first: if that fails, nothing is touched, not even unfinished moves.
     snapshot = exporter.enumerate_library()
     if snapshot is None:

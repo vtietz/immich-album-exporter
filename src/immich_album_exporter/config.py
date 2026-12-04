@@ -19,6 +19,8 @@ SelectionMode = Literal["owned", "shared", "owned_or_shared"]
 SelectionSource = Literal["albums", "library"]
 CollisionPolicy = Literal["append", "skip", "overwrite"]
 DeduplicationMode = Literal["global", "album", "none"]
+AlbumFolderLayout = Literal["single", "all_albums"]
+LinkFallback = Literal["none", "copy"]
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -86,7 +88,7 @@ def _parse_album_folders(value: Any) -> AlbumFoldersConfig:
         return AlbumFoldersConfig()
     if not isinstance(value, dict):
         raise ValueError("Invalid selection.album_folders: expected a mapping")
-    unknown = set(value) - {"enabled", "include_shared", "priority", "fallback"}
+    unknown = set(value) - {"enabled", "include_shared", "priority", "fallback", "layout", "link_fallback"}
     if unknown:
         raise ValueError(f"Invalid keys in selection.album_folders: {', '.join(sorted(map(str, unknown)))}")
 
@@ -98,7 +100,23 @@ def _parse_album_folders(value: Any) -> AlbumFoldersConfig:
         include_shared=_as_bool(value.get("include_shared"), False),
         priority=_parse_string_list(value.get("priority"), "selection.album_folders.priority"),
         fallback=fallback.strip(),
+        layout=cast(
+            AlbumFolderLayout,
+            _parse_choice(value.get("layout"), "selection.album_folders.layout", ("single", "all_albums"), "single"),
+        ),
+        link_fallback=cast(
+            LinkFallback,
+            _parse_choice(value.get("link_fallback"), "selection.album_folders.link_fallback", ("none", "copy"), "none"),
+        ),
     )
+
+
+def _parse_choice(value: Any, field_name: str, choices: tuple[str, ...], default: str) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, str) and value.strip().lower() in choices:
+        return value.strip().lower()
+    raise ValueError(f"Invalid {field_name}: {value!r}. Expected one of: {', '.join(choices)}")
 
 
 def _validate_library_source(config: AppConfig) -> None:
@@ -115,6 +133,15 @@ def _validate_library_source(config: AppConfig) -> None:
         problems.append("behavior.deduplication_mode must be global or album (none would export everything again on every run)")
 
     album_folders = selection.album_folders
+    if album_folders.layout == "all_albums" and not album_folders.enabled:
+        problems.append("selection.album_folders.layout: all_albums requires selection.album_folders.enabled: true")
+    if album_folders.link_fallback != "none" and album_folders.layout != "all_albums":
+        problems.append("selection.album_folders.link_fallback requires selection.album_folders.layout: all_albums")
+    if album_folders.layout == "all_albums" and config.behavior.collision_policy == "overwrite":
+        problems.append(
+            "behavior.collision_policy must be append or skip with selection.album_folders.layout: all_albums "
+            "(links never overwrite existing files)"
+        )
     if album_folders.enabled and config.templates.asset_folder is None:
         config.templates.asset_folder = DEFAULT_ALBUM_FOLDER_TEMPLATE
 
@@ -183,6 +210,10 @@ class AlbumFoldersConfig:
     include_shared: bool = False
     priority: list[str] = field(default_factory=list)
     fallback: str = "No Album"
+    # single: one folder per asset, chosen by `priority`. all_albums: a hard link in every eligible album folder.
+    layout: AlbumFolderLayout = "single"
+    # all_albums only: what to do when the filesystem cannot create a hard link.
+    link_fallback: LinkFallback = "none"
 
 
 @dataclass(slots=True)
@@ -418,6 +449,6 @@ def _build_app_config(expanded: dict[str, Any], name: str | None = None) -> AppC
     )
     if config.selection.source == "library":
         _validate_library_source(config)
-    elif config.selection.album_folders.enabled:
+    elif (folders := config.selection.album_folders).enabled or folders.layout != "single" or folders.link_fallback != "none":
         raise ValueError("selection.album_folders requires selection.source: library")
     return config

@@ -6,6 +6,7 @@ from fnmatch import fnmatch
 import logging
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 from croniter import croniter
 import httpx
 
-from .album_folders import EligibleAlbum, album_folder_for, lookup_album_memberships
+from .album_folders import EligibleAlbum, album_folder_for, lookup_album_memberships, ordered_albums
 from .config import AppConfig, PollConfig
 from .immich_client import (
     AlbumIdentityError,
@@ -24,7 +25,7 @@ from .immich_client import (
     album_owner_id,
 )
 from .metadata import parse_datetime, resolve_album_date, resolve_asset_date, resolve_extension, resolve_original_filename
-from .moves import resume_pending_moves
+from .moves import HardLinkUnsupported, link_without_overwrite, place_without_overwrite, resume_pending_moves
 from .state import AssetImportRecord, StateStore
 from .template import TemplateRenderError, TemplateRenderer
 
@@ -34,6 +35,10 @@ logger = logging.getLogger(__name__)
 # State scope (`asset_imports.album_id`) of assets exported with `selection.source: library`.
 # Album IDs are UUIDs, so this can never collide with a real album.
 LIBRARY_SCOPE_ID = "__library__"
+# State scopes of the entries of `selection.album_folders.layout: all_albums`: one per
+# eligible album, and one for the fallback folder of assets in no eligible album.
+ALL_ALBUMS_SCOPE_PREFIX = f"{LIBRARY_SCOPE_ID}:album:"
+ALL_ALBUMS_FALLBACK_SCOPE_ID = f"{LIBRARY_SCOPE_ID}:fallback"
 
 ALBUM_PERMISSIONS = "album.read, asset.read, asset.download"
 LIBRARY_PERMISSIONS = "user.read, asset.read, asset.download"
@@ -63,6 +68,11 @@ class SyncSummary:
     library_failed: int = 0
     assets_not_owned: int = 0
     assets_unverified: int = 0
+    # layout: all_albums only. Album entries created from an already exported file.
+    links_created: int = 0
+    copies_created: int = 0
+    # Entries not created because the filesystem cannot hard link (and link_fallback is none).
+    links_failed: int = 0
 
     @property
     def succeeded(self) -> bool:
@@ -99,6 +109,7 @@ class AlbumExporter:
         self._state = state
         self._renderer = renderer
         self._log = _ProfileLogger(logger, config.name)
+        self._link_failure_reported = False
 
     @property
     def name(self) -> str | None:
@@ -107,6 +118,11 @@ class AlbumExporter:
     @property
     def _is_library(self) -> bool:
         return self._config.selection.source == "library"
+
+    @property
+    def _is_all_albums(self) -> bool:
+        album_folders = self._config.selection.album_folders
+        return self._is_library and album_folders.enabled and album_folders.layout == "all_albums"
 
     @property
     def config(self) -> AppConfig:
@@ -196,10 +212,14 @@ class AlbumExporter:
             return summary
 
         pending = {move.asset_id for move in self._state.pending_moves()}
+        self._link_failure_reported = False
         for asset in self.owned_assets(snapshot, summary):
             if asset["id"] in pending:
                 self._log.warning("Skipping asset %s because a layout move for it is unfinished", asset["id"])
                 summary.assets_failed += 1
+                continue
+            if self._is_all_albums:
+                self._export_to_all_albums(snapshot, asset, summary)
                 continue
             result = self._import_asset(
                 LIBRARY_SCOPE_ID, None, asset, None, album_folder=self.album_folder(snapshot, asset["id"])
@@ -264,14 +284,20 @@ class AlbumExporter:
         status = "finished" if summary.succeeded else "finished with errors"
         if not summary.succeeded:
             log = self._log.error
-        elif summary.assets_failed or summary.assets_unverified:
+        elif summary.assets_failed or summary.assets_unverified or summary.links_failed:
             log = self._log.warning
         else:
             log = self._log.info
         if self._is_library:
+            links = ""
+            if self._is_all_albums:
+                links = (
+                    f" linked={summary.links_created} copied={summary.copies_created}"
+                    f" failed_links={summary.links_failed}"
+                )
             log(
                 "Sync %s: source=library imported=%s skipped=%s conflicted=%s failed_downloads=%s "
-                "not_owned=%s unverified_owner=%s failed_enumeration=%s",
+                "not_owned=%s unverified_owner=%s failed_enumeration=%s%s",
                 status,
                 summary.assets_imported,
                 summary.assets_skipped,
@@ -280,6 +306,7 @@ class AlbumExporter:
                 summary.assets_not_owned,
                 summary.assets_unverified,
                 summary.library_failed,
+                links,
             )
             return
         log(
@@ -475,6 +502,222 @@ class AlbumExporter:
         self._log.info("Imported asset %s -> %s", asset_id, target_path)
         return "imported"
 
+    # -- layout: all_albums ---------------------------------------------------------
+
+    def _all_albums_entries(self, snapshot: LibrarySnapshot, asset_id: str) -> list[tuple[str, str]]:
+        """(state scope, album folder) of every entry an asset should have, primary album first."""
+        settings = self._config.selection.album_folders
+        albums = (snapshot.memberships or {}).get(asset_id)
+        if not albums:
+            return [(ALL_ALBUMS_FALLBACK_SCOPE_ID, settings.fallback)]
+        return [(ALL_ALBUMS_SCOPE_PREFIX + album.id, album.name) for album in ordered_albums(albums, settings.priority)]
+
+    def _export_to_all_albums(self, snapshot: LibrarySnapshot, asset: dict[str, Any], summary: SyncSummary) -> None:
+        """Give an asset one file in every eligible album folder (or the fallback folder).
+
+        The asset is downloaded at most once; every other entry is a hard link to a
+        surviving copy. Recorded paths are kept: a missing file is recreated at its
+        recorded path, and entries of albums the asset left are not touched.
+        """
+        asset_id = asset["id"]
+        if self._is_deleted_or_trashed_asset(asset):
+            self._log.info("Skipping asset %s because it is marked deleted/trashed in Immich", asset_id)
+            summary.assets_skipped += 1
+            return
+
+        root = self._config.paths.target_root
+        dry_run = self._config.behavior.dry_run
+        # Every tracked file of this asset that still exists, under any scope.
+        surviving: list[str] = []
+        for record in self._state.get_imported_assets_anywhere(asset_id):
+            if record.target_relpath and record.target_relpath not in surviving and (root / record.target_relpath).is_file():
+                surviving.append(record.target_relpath)
+
+        asset_date = resolve_asset_date(asset)
+        for scope, album_folder in self._all_albums_entries(snapshot, asset_id):
+            record = self._state.get_asset_import(scope, asset_id)
+            target_relpath: str | None = None
+            if record and record.target_relpath:
+                recorded = root / record.target_relpath
+                if record.status == "imported" and recorded.exists():
+                    summary.assets_skipped += 1
+                    continue
+                if record.status == "pending" and recorded.is_file():
+                    # An earlier run created this entry but stopped before recording it.
+                    # Entries are placed atomically and never over an existing name, so
+                    # the file is complete and ours.
+                    if not dry_run:
+                        self._state.save_asset_import(scope, asset_id, record.target_relpath, "imported")
+                    if record.target_relpath not in surviving:
+                        surviving.append(record.target_relpath)
+                    summary.assets_skipped += 1
+                    continue
+                if record.status == "imported" or not os.path.lexists(recorded):
+                    # Missing file, or an earlier attempt that reserved this name: restore it there.
+                    target_relpath = record.target_relpath
+
+            if target_relpath is None:
+                try:
+                    folder = self.render_library_folder(asset, album_folder)
+                    existing = next((path for path in surviving if Path(path).parent == Path(folder)), None)
+                    if existing is not None:
+                        # The asset already has a file in this folder (another album with the
+                        # same folder name, or an earlier single-folder export): reuse it.
+                        if not dry_run:
+                            self._state.save_asset_import(scope, asset_id, existing, "imported")
+                        summary.assets_skipped += 1
+                        continue
+                    target_path = self._resolve_target_path(
+                        album_id=scope,
+                        album=None,
+                        asset_id=asset_id,
+                        asset=asset,
+                        asset_date=asset_date,
+                        album_directory=folder,
+                        original_filename=resolve_original_filename(asset),
+                        ext=resolve_extension(asset),
+                        record=None,
+                    )
+                except TemplateRenderError as error:
+                    self._log.warning("Skipping asset %s for album folder %r because a template failed: %s", asset_id, album_folder, error)
+                    if not dry_run:
+                        self._state.save_asset_import(scope, asset_id, None, "skipped_template_error")
+                    summary.assets_skipped += 1
+                    continue
+                if target_path is None:
+                    self._log.info("Skipping asset %s in %s due to collision policy", asset_id, folder)
+                    if not dry_run:
+                        self._state.save_asset_import(scope, asset_id, None, "skipped_conflict")
+                    summary.assets_conflicted += 1
+                    continue
+                target_relpath = target_path.relative_to(root).as_posix()
+
+            result = self._create_entry(scope, asset_id, target_relpath, surviving, asset_date)
+            if result == "download_failed":
+                # Without a copy no other entry can be created either; the next run retries.
+                summary.assets_failed += 1
+                return
+            if result == "imported":
+                summary.assets_imported += 1
+            elif result == "linked":
+                summary.links_created += 1
+            elif result == "copied":
+                summary.copies_created += 1
+            elif result == "link_failed":
+                summary.links_failed += 1
+            else:
+                summary.assets_failed += 1
+                continue
+            if result != "link_failed":
+                surviving.append(target_relpath)
+
+    def _create_entry(
+        self, scope: str, asset_id: str, target_relpath: str, surviving: list[str], asset_date: datetime
+    ) -> str:
+        """Create one entry from a surviving copy, or by downloading if there is none."""
+        root = self._config.paths.target_root
+        target_path = root / target_relpath
+        sources = [path for path in surviving if path != target_relpath]
+
+        if self._config.behavior.dry_run:
+            if not sources:
+                self._log.info("Dry-run import %s -> %s", asset_id, target_path)
+                return "imported"
+            self._log.info("Dry-run link %s: %s -> %s", asset_id, sources[0], target_relpath)
+            return "linked"
+
+        # Reserve the path before creating the file: if the process stops after the
+        # file is placed but before it is recorded, the next run adopts it.
+        self._state.save_asset_import(scope, asset_id, target_relpath, "pending")
+
+        if not sources:
+            try:
+                self._download_to_target(asset_id, target_path, asset_date)
+            except httpx.HTTPStatusError as error:
+                status_code = error.response.status_code
+                self._log.warning(
+                    "Skipping asset %s because Immich returned HTTP %s while downloading original", asset_id, status_code
+                )
+                self._state.save_asset_import(scope, asset_id, target_relpath, f"skipped_download_http_{status_code}")
+                return "download_failed"
+            except httpx.HTTPError as error:
+                self._log.warning("Skipping asset %s because download request failed: %s", asset_id, error)
+                self._state.save_asset_import(scope, asset_id, target_relpath, "skipped_download_error")
+                return "download_failed"
+            except FileExistsError:
+                return self._entry_taken(scope, asset_id, target_relpath)
+            self._state.save_asset_import(scope, asset_id, target_relpath, "imported")
+            self._log.info("Imported asset %s -> %s", asset_id, target_path)
+            return "imported"
+
+        # Any copy may serve as the link source; copies on another filesystem cannot.
+        unsupported: HardLinkUnsupported | None = None
+        other_error: OSError | None = None
+        for source in sources:
+            try:
+                link_without_overwrite(root / source, target_path)
+            except FileExistsError:
+                return self._entry_taken(scope, asset_id, target_relpath)
+            except HardLinkUnsupported as error:
+                unsupported = error
+                continue
+            except OSError as error:
+                other_error = error
+                continue
+            self._state.save_asset_import(scope, asset_id, target_relpath, "imported")
+            self._log.info("Linked asset %s: %s -> %s", asset_id, source, target_relpath)
+            return "linked"
+
+        if unsupported is None:
+            self._log.warning("Could not link asset %s to %s: %s", asset_id, target_relpath, other_error)
+            return "failed"
+        if self._config.selection.album_folders.link_fallback != "copy":
+            self._report_link_failure(asset_id, target_relpath, unsupported)
+            # Keep the name reserved, so a later run creates the entry at the same path.
+            self._state.save_asset_import(scope, asset_id, target_relpath, "skipped_link_unsupported")
+            return "link_failed"
+        for source in sources:
+            try:
+                self._copy_to_target(root / source, target_path)
+            except FileExistsError:
+                return self._entry_taken(scope, asset_id, target_relpath)
+            except OSError as error:
+                other_error = error
+                continue
+            self._state.save_asset_import(scope, asset_id, target_relpath, "imported")
+            self._log.info("Copied asset %s: %s -> %s (hard link not possible)", asset_id, source, target_relpath)
+            return "copied"
+        self._log.warning("Could not copy asset %s to %s: %s", asset_id, target_relpath, other_error)
+        return "failed"
+
+    def _entry_taken(self, scope: str, asset_id: str, target_relpath: str) -> str:
+        """Another file took the name after it was chosen: release it; the next run picks a new one."""
+        self._log.warning("Not creating %s for asset %s: the name was taken during the sync", target_relpath, asset_id)
+        self._state.save_asset_import(scope, asset_id, None, "skipped_conflict")
+        return "failed"
+
+    def _report_link_failure(self, asset_id: str, target_relpath: str, error: OSError) -> None:
+        if self._link_failure_reported:
+            self._log.debug("Could not hard link asset %s to %s: %s", asset_id, target_relpath, error)
+            return
+        self._link_failure_reported = True
+        self._log.warning(
+            "Could not hard link asset %s to %s: %s. The target filesystem does not support hard links here; "
+            "entries in further albums are not created. Set selection.album_folders.link_fallback: copy "
+            "to store separate copies instead.",
+            asset_id, target_relpath, error,
+        )
+
+    def _copy_to_target(self, source: Path, target_path: Path) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target_path.parent, suffix=".part", delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            shutil.copy2(source, temporary_path)
+            place_without_overwrite(temporary_path, target_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
     def _is_deleted_or_trashed_asset(self, asset: dict[str, Any]) -> bool:
         # Immich may still return soft-deleted assets in album payloads; requesting
         # /assets/{id}/original for those can return HTTP 500.
@@ -528,7 +771,7 @@ class AlbumExporter:
 
         if self._config.behavior.collision_policy == "overwrite":
             return candidate
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
         if self._config.behavior.collision_policy == "skip":
             return None
@@ -542,7 +785,7 @@ class AlbumExporter:
                 ext=ext,
                 collision_suffix=suffix,
             )
-            if not candidate.exists():
+            if not os.path.lexists(candidate):
                 return candidate
 
         raise RuntimeError(f"Unable to find a collision-free target path for asset {asset_id} in {_describe_scope(album_id)}")
@@ -563,16 +806,16 @@ class AlbumExporter:
             if self._config.behavior.collision_policy == "overwrite":
                 temporary_path.replace(target_path)
             else:
-                if target_path.exists():
-                    raise FileExistsError(f"Refusing to overwrite existing file: {target_path}")
-                temporary_path.rename(target_path)
+                place_without_overwrite(temporary_path, target_path)
         finally:
             if temporary_path.exists():
                 temporary_path.unlink(missing_ok=True)
 
 
 def _describe_scope(scope_id: str) -> str:
-    return "the library" if scope_id == LIBRARY_SCOPE_ID else f"album {scope_id}"
+    if scope_id.startswith(LIBRARY_SCOPE_ID):
+        return "the library"
+    return f"album {scope_id}"
 
 
 def _describe_error(error: Exception, permissions: str = ALBUM_PERMISSIONS) -> str:

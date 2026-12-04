@@ -21,6 +21,10 @@ selection:
   #   include_shared: false
   #   priority: [Camera, Screenshots]
   #   fallback: No Album
+  #   # single: one folder per asset (by priority). all_albums: hard link into every album folder.
+  #   layout: single
+  #   # all_albums only: copy instead when hard links are unavailable (uses extra space).
+  #   link_fallback: none
 
 poll:
   interval_seconds: 600

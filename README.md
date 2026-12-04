@@ -310,6 +310,6 @@ For unattended setups, pin a release instead of `latest` by setting `IMMICH_ALBU
 
 ### Creating a release
 
-1. Bump `__version__` in [src/immich_album_exporter/__init__.py](src/immich_album_exporter/__init__.py) and push to `main`.
+1. Bump `__version__` in [src/immich_album_exporter/__init__.py](src/immich_album_exporter/__init__.py), rename `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) to `## X.Y.Z (YYYY-MM-DD)`, and push to `main`.
 2. Run `gh release create vX.Y.Z --title vX.Y.Z --notes "..."` (or `--generate-notes`). The tag triggers CI, which publishes the versioned image after the tests pass.
 

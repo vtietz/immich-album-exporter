@@ -2,8 +2,10 @@
 #
 # What this config does:
 #
-# 1. "default" profile: exports albums (owned or shared) from the account behind
-#    IMMICH_API_KEY into /target. Each album becomes one folder such as
+# 1. "default" profile: a family album export into /target. It uses Alice's
+#    key (IMMICH_API_KEY), so it can only see albums visible to Alice, and
+#    exports those that the "family" user (selection.user_id) owns or is a
+#    member of. Each album becomes one folder such as
 #    "2025/07-14 Summer Holiday". The folder name is frozen when the album is
 #    first exported, so renaming the album in Immich later does not move files.
 #    Files are named by capture time, e.g. "20250714_153012.jpg".
@@ -30,9 +32,14 @@
 #   compose file.
 # - Pass IMMICH_API_KEY (Alice's account) and IMMICH_BOB_API_KEY (Bob's account)
 #   into the container. Each key must be created inside that user's account.
-# - Replace the user_id values with the real Immich user IDs, or remove them.
-#   For library backups they are a safety check: the run stops if the API key
-#   belongs to a different user.
+# - Replace the user_id values with real Immich user IDs. selection.user_id
+#   means different things depending on the source:
+#   - Album exports (default): it selects albums. With owned_or_shared, only
+#     albums that this user owns or is a member of are exported. It can be a
+#     different user than the API key's owner. Remove it to export every album
+#     the key can see.
+#   - Library backups (alice, bob): it is a safety check. It must be the API
+#     key's owner, otherwise the run stops before anything is downloaded.
 # - Hard links need each target root to be on one filesystem that supports
 #   them (some SMB/FAT mounts do not). Set link_fallback: copy to store real
 #   copies instead.
@@ -48,7 +55,8 @@ immich:
 # Shared defaults. Every entry under "users" is merged on top of these.
 selection:
   mode: owned_or_shared
-  user_id: 00000000-0000-0000-0000-000000000001
+  # Album filter: the "family" user, not the API key's owner (see above).
+  user_id: 00000000-0000-0000-0000-000000000003
   start_date: ${IMMICH_SELECTION_START_DATE:}
   include_album_ids: []
   exclude_album_ids: []
@@ -73,7 +81,7 @@ behavior:
   dry_run: false
 
 users:
-  # Album export with the shared defaults above.
+  # Family album export with the shared defaults above.
   - name: default
     paths:
       target_root: /target
@@ -88,6 +96,7 @@ users:
         layout: all_albums
         link_fallback: none
         fallback: No Album
+      # Identity check: Alice's own user ID, matching IMMICH_API_KEY.
       user_id: 00000000-0000-0000-0000-000000000001
       start_date: null
     paths:
